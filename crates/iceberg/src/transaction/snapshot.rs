@@ -864,6 +864,7 @@ impl<'a> SnapshotProducer<'a> {
     pub(crate) fn prepare_summary<OP: SnapshotProduceOperation>(
         &self,
         snapshot_produce_operation: &OP,
+        filtered_delete_files: &[DataFile],
     ) -> Result<Summary> {
         let table_metadata = self.table.metadata_ref();
 
@@ -944,6 +945,14 @@ impl<'a> SnapshotProducer<'a> {
             }
         }
 
+        for delete_file in filtered_delete_files {
+            summary_collector.remove_file(
+                delete_file,
+                table_metadata.current_schema().clone(),
+                partition_spec(delete_file)?,
+            );
+        }
+
         let previous_snapshot = table_metadata.snapshot_for_ref(&self.target_branch);
 
         // User-supplied snapshot properties are applied first, then the computed
@@ -964,6 +973,25 @@ impl<'a> SnapshotProducer<'a> {
         // added by this commit. The producer already collected the exact removed files above, so
         // all replace-files operations must roll summaries forward incrementally.
         update_snapshot_summaries(summary, previous_snapshot.map(|s| s.summary()), false)
+    }
+
+    /// Delete files that the delete filter manager dropped from `manifests` on its own, for
+    /// example because they are older than every live data file or reference only a removed
+    /// data file. Delete files this producer removes explicitly are already counted by
+    /// [`Self::prepare_summary`], so they are left out.
+    pub(crate) fn filtered_delete_files(&self, manifests: &[ManifestFile]) -> Vec<DataFile> {
+        let Some(filter) = &self.delete_filter_manager else {
+            return vec![];
+        };
+        filter
+            .removed_files(manifests)
+            .into_iter()
+            .filter(|file| {
+                !self
+                    .removed_delete_file_identities
+                    .contains(&data_file_identity(file))
+            })
+            .collect()
     }
 
     fn generate_manifest_list_file_path(&self, attempt: i64) -> Result<String> {
@@ -991,8 +1019,9 @@ impl<'a> SnapshotProducer<'a> {
         let manifests = self
             .prepare_manifests(&snapshot_produce_operation, &process)
             .await?;
+        let filtered_delete_files = self.filtered_delete_files(&manifests);
         let summary = self
-            .prepare_summary(&snapshot_produce_operation)
+            .prepare_summary(&snapshot_produce_operation, &filtered_delete_files)
             .map_err(|err| {
                 Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.")
                     .with_source(err)
