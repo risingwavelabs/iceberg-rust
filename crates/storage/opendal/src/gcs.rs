@@ -101,7 +101,7 @@ pub(crate) fn gcs_config_build(
     }
     let mut builder = cfg.into_builder().bucket(bucket);
     if let Some(provider) = credentials {
-        builder = builder.credential_provider_chain(ProvideCredentialChain::new().push(
+        builder = builder.credential_provider(ProvideCredentialChain::new().push(
             VendedGcsCredentialProvider(VendedCredentialSource {
                 provider: provider.clone(),
                 location: path.to_string(),

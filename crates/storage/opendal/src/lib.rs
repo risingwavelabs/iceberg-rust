@@ -281,11 +281,11 @@ pub(crate) const CREDENTIALED_DELETE_CONCURRENCY: usize = 32;
 ))]
 fn credentialed_delete_batch_size(capability: opendal::Capability) -> usize {
     // Bound queued paths independently of a service's maximum request size.
-    const CREDENTIALED_DELETE_BUFFER_SIZE: usize = 1024;
+    const CREDENTIALED_DELETE_BUFFER_SIZE: u64 = 1024;
     capability
-        .delete_max_size
+        .delete_max_size()
         .unwrap_or(1)
-        .clamp(1, CREDENTIALED_DELETE_BUFFER_SIZE)
+        .clamp(1, CREDENTIALED_DELETE_BUFFER_SIZE) as usize
 }
 
 /// Keep bulk deletion within one backend resource and selected credential scope.
@@ -861,12 +861,9 @@ impl RuntimeStorage {
             }
             #[cfg(feature = "opendal-fs")]
             OpenDalStorage::LocalFs => {
-                let op = fs_config_build()?;
-                if let Some(stripped) = path.strip_prefix("file:/") {
-                    (op, stripped)
-                } else {
-                    (op, &path[1..])
-                }
+                let (root, relative) =
+                    fs_split_root(path.strip_prefix("file:/").unwrap_or(&path[1..]));
+                (fs_config_build(root)?, relative)
             }
             #[cfg(feature = "opendal-oss")]
             OpenDalStorage::Oss { config } => {
@@ -975,6 +972,12 @@ impl RuntimeStorage {
         match &self.backend {
             #[cfg(feature = "opendal-hf")]
             OpenDalStorage::Hf { .. } => hf_batch_key(path),
+            #[cfg(feature = "opendal-fs")]
+            OpenDalStorage::LocalFs => {
+                fs_split_root(path.strip_prefix("file:/").unwrap_or(&path[1..]))
+                    .0
+                    .to_string()
+            }
             _ => url::Url::parse(path)
                 .ok()
                 .and_then(|u| u.host_str().map(|s| s.to_string()))
@@ -992,7 +995,9 @@ impl RuntimeStorage {
             #[cfg(feature = "opendal-memory")]
             OpenDalStorage::Memory(_) => Ok(path.strip_prefix("memory:/").unwrap_or(&path[1..])),
             #[cfg(feature = "opendal-fs")]
-            OpenDalStorage::LocalFs => Ok(path.strip_prefix("file:/").unwrap_or(&path[1..])),
+            OpenDalStorage::LocalFs => {
+                Ok(fs_split_root(path.strip_prefix("file:/").unwrap_or(&path[1..])).1)
+            }
             #[cfg(feature = "opendal-s3")]
             OpenDalStorage::S3 { .. } => {
                 let url = url::Url::parse(path)?;
