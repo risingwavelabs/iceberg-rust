@@ -281,11 +281,11 @@ pub(crate) const CREDENTIALED_DELETE_CONCURRENCY: usize = 32;
 ))]
 fn credentialed_delete_batch_size(capability: opendal::Capability) -> usize {
     // Bound queued paths independently of a service's maximum request size.
-    const CREDENTIALED_DELETE_BUFFER_SIZE: usize = 1024;
+    const CREDENTIALED_DELETE_BUFFER_SIZE: u64 = 1024;
     capability
-        .delete_max_size
+        .delete_max_size()
         .unwrap_or(1)
-        .clamp(1, CREDENTIALED_DELETE_BUFFER_SIZE)
+        .clamp(1, CREDENTIALED_DELETE_BUFFER_SIZE) as usize
 }
 
 /// Keep bulk deletion within one backend resource and selected credential scope.
