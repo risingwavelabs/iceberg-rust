@@ -55,6 +55,7 @@ pub struct ArrowReaderBuilder {
     batch_size: Option<usize>,
     file_io: FileIO,
     concurrency_limit_data_files: usize,
+    row_filter_enabled: bool,
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
     parquet_read_options: ParquetReadOptions,
@@ -70,6 +71,7 @@ impl ArrowReaderBuilder {
             batch_size: None,
             file_io,
             concurrency_limit_data_files: num_cpus,
+            row_filter_enabled: true,
             row_group_filtering_enabled: true,
             row_selection_enabled: false,
             parquet_read_options: ParquetReadOptions::builder().build(),
@@ -87,6 +89,19 @@ impl ArrowReaderBuilder {
     /// to something other than the default
     pub fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.batch_size = Some(batch_size);
+        self
+    }
+
+    /// Determines whether to apply the scan predicate as a Parquet row filter.
+    ///
+    /// Enabled by default. When disabled, the scan predicate can still prune row groups
+    /// and pages if those options are enabled, but the caller must filter the remaining
+    /// rows. Equality and position deletes are applied regardless of this option.
+    ///
+    /// Only supply predicates that are safe for the file's physical schema to the
+    /// metadata pruning paths. Filtering the remaining rows cannot recover pruned rows.
+    pub fn with_row_filter_enabled(mut self, row_filter_enabled: bool) -> Self {
+        self.row_filter_enabled = row_filter_enabled;
         self
     }
 
@@ -139,6 +154,7 @@ impl ArrowReaderBuilder {
                 self.runtime.clone(),
             ),
             concurrency_limit_data_files: self.concurrency_limit_data_files,
+            row_filter_enabled: self.row_filter_enabled,
             row_group_filtering_enabled: self.row_group_filtering_enabled,
             row_selection_enabled: self.row_selection_enabled,
             parquet_read_options: self.parquet_read_options,
@@ -156,6 +172,7 @@ pub struct ArrowReader {
     /// the maximum number of data files that can be fetched at the same time
     concurrency_limit_data_files: usize,
 
+    row_filter_enabled: bool,
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
     parquet_read_options: ParquetReadOptions,

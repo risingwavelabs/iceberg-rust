@@ -70,6 +70,7 @@ impl ArrowReader {
             delete_file_loader: self
                 .delete_file_loader
                 .with_scan_metrics(scan_metrics.clone()),
+            row_filter_enabled: self.row_filter_enabled,
             row_group_filtering_enabled: self.row_group_filtering_enabled,
             row_selection_enabled: self.row_selection_enabled,
             parquet_read_options: self.parquet_read_options,
@@ -123,6 +124,7 @@ struct FileScanTaskReader {
     batch_size: Option<usize>,
     file_io: FileIO,
     delete_file_loader: CachingDeleteFileLoader,
+    row_filter_enabled: bool,
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
     parquet_read_options: ParquetReadOptions,
@@ -551,34 +553,18 @@ impl FileScanTaskReader {
         let delete_filter = delete_filter_rx.await.unwrap()?;
         let delete_predicate = delete_filter.build_equality_delete_predicate(&task).await?;
 
-        // In addition to the optional predicate supplied in the `FileScanTask`,
-        // we also have an optional predicate resulting from equality delete files.
-        // If both are present, we logical-AND them together to form a single filter
-        // predicate that we can pass to the `RecordBatchStreamBuilder`.
-        let final_predicate = match (&task.predicate, delete_predicate) {
+        // Both predicates can prune data. Only the equality-delete predicate must
+        // always be enforced on the surviving rows.
+        let pruning_predicate = match (&task.predicate, &delete_predicate) {
             (None, None) => None,
-            (Some(predicate), None) => Some(predicate.clone()),
-            (None, Some(ref predicate)) => Some(predicate.clone()),
+            (Some(predicate), None) | (None, Some(predicate)) => Some(predicate.clone()),
             (Some(filter_predicate), Some(delete_predicate)) => {
-                Some(filter_predicate.clone().and(delete_predicate))
+                Some(filter_predicate.clone().and(delete_predicate.clone()))
             }
         };
 
-        // There are three possible sources for potential lists of selected RowGroup indices,
-        // and two for `RowSelection`s.
-        // Selected RowGroup index lists can come from three sources:
-        //   * When task.start and task.length specify a byte range (file splitting);
-        //   * When there are equality delete files that are applicable;
-        //   * When there is a scan predicate and row_group_filtering_enabled = true.
-        // `RowSelection`s can be created in either or both of the following cases:
-        //   * When there are positional delete files that are applicable;
-        //   * When there is a scan predicate and row_selection_enabled = true
-        // Note that row group filtering from predicates only happens when
-        // there is a scan predicate AND row_group_filtering_enabled = true,
-        // but we perform row selection filtering if there are applicable
-        // equality delete files OR (there is a scan predicate AND row_selection_enabled),
-        // since the only implemented method of applying positional deletes is
-        // by using a `RowSelection`.
+        // Intersect the task's byte range with any row groups selected by statistics.
+        // Within those groups, intersect any page selection with position deletes.
         let mut selected_row_group_indices = None;
         let mut row_selection = None;
 
@@ -593,7 +579,11 @@ impl FileScanTaskReader {
             selected_row_group_indices = Some(byte_range_filtered_row_groups);
         }
 
-        if let Some(predicate) = final_predicate {
+        if let Some(predicate) = pruning_predicate
+            && (self.row_filter_enabled
+                || self.row_group_filtering_enabled
+                || self.row_selection_enabled)
+        {
             let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
                 record_batch_stream_builder.parquet_schema(),
                 record_batch_stream_builder.schema(),
@@ -601,13 +591,16 @@ impl FileScanTaskReader {
                 use_position_fallback,
             )?;
 
-            let row_filter = ArrowReader::get_row_filter(
-                &predicate,
-                record_batch_stream_builder.parquet_schema(),
-                &iceberg_field_ids,
-                &field_id_map,
-            )?;
-            record_batch_stream_builder = record_batch_stream_builder.with_row_filter(row_filter);
+            if self.row_filter_enabled {
+                let row_filter = ArrowReader::get_row_filter(
+                    &predicate,
+                    record_batch_stream_builder.parquet_schema(),
+                    &iceberg_field_ids,
+                    &field_id_map,
+                )?;
+                record_batch_stream_builder =
+                    record_batch_stream_builder.with_row_filter(row_filter);
+            }
 
             if self.row_group_filtering_enabled {
                 let predicate_filtered_row_groups = ArrowReader::get_selected_row_group_indices(
@@ -641,6 +634,24 @@ impl FileScanTaskReader {
                     &task.schema,
                 )?;
             }
+        }
+
+        if !self.row_filter_enabled
+            && let Some(predicate) = delete_predicate
+        {
+            let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
+                record_batch_stream_builder.parquet_schema(),
+                record_batch_stream_builder.schema(),
+                &predicate,
+                use_position_fallback,
+            )?;
+            let row_filter = ArrowReader::get_row_filter(
+                &predicate,
+                record_batch_stream_builder.parquet_schema(),
+                &iceberg_field_ids,
+                &field_id_map,
+            )?;
+            record_batch_stream_builder = record_batch_stream_builder.with_row_filter(row_filter);
         }
 
         let positional_delete_indexes = delete_filter.get_delete_vector(&task);
@@ -2434,6 +2445,148 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn test_row_filter_disabled_preserves_pruning_and_deletes() {
+        use parquet::file::properties::EnabledStatistics;
+
+        use crate::arrow::schema_to_arrow_schema;
+        use crate::expr::{Bind, Reference};
+        use crate::scan::FileScanTaskDeleteFile;
+        use crate::spec::{DataContentType, Datum};
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let write = |name: &str, values: Vec<i32>| {
+            let path = format!("{dir}/{name}");
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(6))
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2)
+                .set_dictionary_enabled(false)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .build();
+            let mut writer = ArrowWriter::try_new(
+                File::create(&path).unwrap(),
+                arrow_schema.clone(),
+                Some(props),
+            )
+            .unwrap();
+            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
+                Int32Array::from(values),
+            )])
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            path
+        };
+        // Two row groups of six rows, with three pages of two rows each. `id > 8`
+        // excludes the first group and the first page of the second group.
+        let data = write("data.parquet", (0..12).collect());
+        let equality = write("equality.parquet", vec![10]);
+        let position = write_positional_delete(dir, "position.parquet", &data, &[11]);
+        let delete = |path: String, file_type, equality_ids| {
+            FileScanTaskDeleteFile::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                .with_file_path(path)
+                .with_file_type(file_type)
+                .with_partition_spec_id(0)
+                .with_sequence_number(1)
+                .with_equality_ids(equality_ids)
+                .build()
+        };
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&data).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(data)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema.clone())
+            .with_project_field_ids(vec![1, RESERVED_FIELD_ID_POS])
+            .with_predicate(Some(
+                Reference::new("id")
+                    .greater_than(Datum::int(8))
+                    .bind(schema, true)
+                    .unwrap(),
+            ))
+            .with_case_sensitive(true)
+            .build();
+        let read = async |row_filter, row_groups, pages, deletes| {
+            let mut task = task.clone();
+            task.deletes = deletes;
+            let mut builder = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_row_group_filtering_enabled(row_groups)
+                .with_row_selection_enabled(pages);
+            if let Some(enabled) = row_filter {
+                builder = builder.with_row_filter_enabled(enabled);
+            }
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+            let batches: Vec<RecordBatch> = builder
+                .build()
+                .read(tasks)
+                .unwrap()
+                .stream()
+                .try_collect()
+                .await
+                .unwrap();
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let ids = batch
+                        .column(0)
+                        .as_primitive::<arrow_array::types::Int32Type>();
+                    let positions = batch
+                        .column_by_name(RESERVED_COL_NAME_POS)
+                        .unwrap()
+                        .as_primitive::<arrow_array::types::Int64Type>();
+                    ids.values()
+                        .iter()
+                        .copied()
+                        .zip(positions.values().iter().copied())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(None, true, false, vec![]).await, vec![
+            (9, 9),
+            (10, 10),
+            (11, 11)
+        ]);
+        assert_eq!(
+            read(Some(false), false, false, vec![]).await,
+            (0..12).map(|i| (i, i64::from(i))).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read(Some(false), true, false, vec![]).await,
+            (6..12).map(|i| (i, i64::from(i))).collect::<Vec<_>>()
+        );
+        assert_eq!(read(Some(false), false, true, vec![]).await, vec![
+            (8, 8),
+            (9, 9),
+            (10, 10),
+            (11, 11)
+        ]);
+        let deletes = vec![
+            delete(equality, DataContentType::EqualityDeletes, Some(vec![1])),
+            delete(position, DataContentType::PositionDeletes, None),
+        ];
+        assert_eq!(
+            read(Some(false), false, false, deletes.clone()).await,
+            (0..10).map(|i| (i, i64::from(i))).collect::<Vec<_>>()
+        );
+        assert_eq!(read(Some(false), true, true, deletes).await, vec![
+            (8, 8),
+            (9, 9)
+        ]);
     }
 
     #[tokio::test]
