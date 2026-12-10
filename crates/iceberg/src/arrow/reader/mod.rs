@@ -98,8 +98,9 @@ impl ArrowReaderBuilder {
     /// and pages if those options are enabled, but the caller must filter the remaining
     /// rows. Equality and position deletes are applied regardless of this option.
     ///
-    /// Only supply predicates that are safe for the file's physical schema to the
-    /// metadata pruning paths. Filtering the remaining rows cannot recover pruned rows.
+    /// In this mode, metadata pruning is conservative: it uses supported predicates
+    /// on flat booleans and signed integers with matching embedded field IDs and
+    /// physical types, excluding fields supplied by identity partitions.
     pub fn with_row_filter_enabled(mut self, row_filter_enabled: bool) -> Self {
         self.row_filter_enabled = row_filter_enabled;
         self

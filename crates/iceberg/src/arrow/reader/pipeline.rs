@@ -555,13 +555,28 @@ impl FileScanTaskReader {
 
         // Both predicates can prune data. Only the equality-delete predicate must
         // always be enforced on the surviving rows.
-        let pruning_predicate = match (&task.predicate, &delete_predicate) {
+        let mut pruning_predicate = match (&task.predicate, &delete_predicate) {
             (None, None) => None,
             (Some(predicate), None) | (None, Some(predicate)) => Some(predicate.clone()),
             (Some(filter_predicate), Some(delete_predicate)) => {
                 Some(filter_predicate.clone().and(delete_predicate.clone()))
             }
         };
+        if !self.row_filter_enabled {
+            pruning_predicate = if !missing_field_ids
+                && (self.row_group_filtering_enabled || self.row_selection_enabled)
+                && let Some(predicate) = pruning_predicate.as_ref()
+            {
+                ArrowReader::pruning_predicate_for_file(
+                    predicate,
+                    &task,
+                    record_batch_stream_builder.parquet_schema(),
+                    record_batch_stream_builder.schema(),
+                )?
+            } else {
+                None
+            };
+        }
 
         // Intersect the task's byte range with any row groups selected by statistics.
         // Within those groups, intersect any page selection with position deletes.
@@ -2587,6 +2602,86 @@ mod tests {
             (8, 8),
             (9, 9)
         ]);
+    }
+
+    #[tokio::test]
+    async fn test_pruning_only_skips_missing_and_promoted_columns() {
+        use crate::expr::{Bind, Predicate, Reference};
+        use crate::spec::{Datum, Literal};
+
+        let tmp = TempDir::new().unwrap();
+        let path = write_plain_parquet(tmp.path().to_str().unwrap(), "old.parquet", vec![], vec![]);
+        let schema = |id_type| {
+            Arc::new(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(id_type)).into(),
+                        NestedField::optional(2, "added", Type::Primitive(PrimitiveType::Int))
+                            .with_initial_default(Literal::int(5))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let read = async |schema: &SchemaRef, predicate: Predicate, prune| {
+            let task = FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(Arc::clone(schema))
+                .with_project_field_ids(vec![1, 2])
+                .with_predicate(Some(predicate.bind(Arc::clone(schema), true).unwrap()))
+                .with_case_sensitive(true)
+                .build();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+            ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_row_group_filtering_enabled(prune)
+                .with_row_selection_enabled(prune)
+                .with_row_filter_enabled(false)
+                .build()
+                .read(tasks)
+                .unwrap()
+                .stream()
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .unwrap()
+        };
+
+        let default_matches = Reference::new("added").equal_to(Datum::int(5));
+        let id_cannot_match = Reference::new("id").greater_than(Datum::int(3));
+        let either = default_matches.clone().or(id_cannot_match.clone());
+        let current = schema(PrimitiveType::Int);
+        let baseline = read(&current, either.clone(), false).await;
+        assert_eq!(baseline.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        assert_eq!(
+            read(&current, default_matches.clone(), true).await,
+            baseline
+        );
+        assert_eq!(read(&current, either, true).await, baseline);
+
+        // The missing column prevents using the OR, but does not prevent the
+        // independent physical ID predicate from pruning an entire row group.
+        let both = default_matches.and(id_cannot_match);
+        assert_eq!(
+            read(&current, both, true)
+                .await
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            0
+        );
+
+        // The same physical ID is present, but its Int32 values are promoted
+        // to Long. The pruning-only path must not reinterpret Int32 bounds.
+        let promoted = schema(PrimitiveType::Long);
+        let predicate = Reference::new("id").greater_than(Datum::long(3));
+        assert_eq!(
+            read(&promoted, predicate.clone(), true).await,
+            read(&promoted, predicate, false).await
+        );
     }
 
     #[tokio::test]

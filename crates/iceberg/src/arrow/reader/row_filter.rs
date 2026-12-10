@@ -23,20 +23,80 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use parquet::arrow::ProjectionMask;
+use arrow_schema::{DataType, Schema as ArrowSchema};
 use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection};
+use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
+use super::projection::build_field_id_map;
 use super::{ArrowReader, PredicateConverter};
 use crate::error::Result;
-use crate::expr::BoundPredicate;
 use crate::expr::visitors::bound_predicate_visitor::visit;
 use crate::expr::visitors::page_index_evaluator::PageIndexEvaluator;
 use crate::expr::visitors::row_group_metrics_evaluator::RowGroupMetricsEvaluator;
-use crate::spec::Schema;
+use crate::expr::{BoundPredicate, BoundReference, PredicateOperator};
+use crate::scan::FileScanTask;
+use crate::spec::{PrimitiveType, Schema, Transform};
 
 impl ArrowReader {
+    /// Build a necessary condition on physical values before defaults, promotions,
+    /// or identity partition constants are applied to the output.
+    pub(super) fn pruning_predicate_for_file(
+        predicate: &BoundPredicate,
+        task: &FileScanTask,
+        parquet_schema: &SchemaDescriptor,
+        arrow_schema: &ArrowSchema,
+    ) -> Result<Option<BoundPredicate>> {
+        // Do not infer a physical column's identity from its position.
+        let Some(field_id_map) = build_field_id_map(parquet_schema)? else {
+            return Ok(None);
+        };
+        let safe_field = |term: &BoundReference| {
+            let field = term.field();
+            let Some(current) = task
+                .schema
+                .as_struct()
+                .fields()
+                .iter()
+                .find(|f| f.id == field.id)
+            else {
+                return false;
+            };
+            if current.field_type != field.field_type || is_identity_partition_field(task, field.id)
+            {
+                return false;
+            }
+            let Some(&index) = field_id_map.get(&field.id) else {
+                return false;
+            };
+            let column = parquet_schema.column(index);
+            let [name] = column.path().parts() else {
+                return false;
+            };
+            let Ok(physical) = arrow_schema.field_with_name(name) else {
+                return false;
+            };
+            if physical
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .and_then(|id| id.parse::<i32>().ok())
+                != Some(field.id)
+            {
+                return false;
+            }
+            // These types have the same ordering in the materialized row and
+            // both Parquet statistics evaluators. Do not reinterpret bounds.
+            matches!(
+                (field.field_type.as_primitive_type(), physical.data_type()),
+                (Some(PrimitiveType::Boolean), DataType::Boolean)
+                    | (Some(PrimitiveType::Int), DataType::Int32)
+                    | (Some(PrimitiveType::Long), DataType::Int64)
+            )
+        };
+        Ok(physical_pruning_predicate(predicate, &safe_field))
+    }
+
     pub(super) fn get_row_filter(
         predicates: &BoundPredicate,
         parquet_schema: &SchemaDescriptor,
@@ -206,6 +266,72 @@ impl ArrowReader {
         }
 
         Ok(selected)
+    }
+}
+
+fn is_identity_partition_field(task: &FileScanTask, id: i32) -> bool {
+    task.partition_spec.as_ref().is_some_and(|spec| {
+        spec.fields()
+            .iter()
+            .any(|field| field.source_id == id && field.transform == Transform::Identity)
+    })
+}
+
+fn physical_pruning_predicate(
+    predicate: &BoundPredicate,
+    safe_field: &impl Fn(&BoundReference) -> bool,
+) -> Option<BoundPredicate> {
+    match predicate {
+        BoundPredicate::And(expr) => {
+            let [left, right] = expr
+                .inputs()
+                .map(|p| physical_pruning_predicate(p, safe_field));
+            match (left, right) {
+                (Some(left), Some(right)) => Some(left.and(right)),
+                (left, right) => left.or(right),
+            }
+        }
+        BoundPredicate::Or(expr) => {
+            // Both sides must contribute a necessary condition. One side alone
+            // cannot be used to prune rows satisfying the other side.
+            let [left, right] = expr.inputs();
+            Some(
+                physical_pruning_predicate(left, safe_field)?
+                    .or(physical_pruning_predicate(right, safe_field)?),
+            )
+        }
+        BoundPredicate::Unary(expr)
+            if matches!(
+                expr.op(),
+                PredicateOperator::IsNull | PredicateOperator::NotNull
+            ) && safe_field(expr.term()) =>
+        {
+            Some(predicate.clone())
+        }
+        BoundPredicate::Binary(expr)
+            if matches!(
+                expr.op(),
+                PredicateOperator::Eq
+                    | PredicateOperator::LessThan
+                    | PredicateOperator::LessThanOrEq
+                    | PredicateOperator::GreaterThan
+                    | PredicateOperator::GreaterThanOrEq
+            ) && expr.term().field().field_type.as_primitive_type()
+                == Some(expr.literal().data_type())
+                && safe_field(expr.term()) =>
+        {
+            Some(predicate.clone())
+        }
+        BoundPredicate::Set(expr)
+            if expr.op() == PredicateOperator::In
+                && expr.literals().iter().all(|literal| {
+                    expr.term().field().field_type.as_primitive_type() == Some(literal.data_type())
+                })
+                && safe_field(expr.term()) =>
+        {
+            Some(predicate.clone())
+        }
+        _ => None,
     }
 }
 
