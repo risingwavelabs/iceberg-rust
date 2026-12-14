@@ -550,10 +550,15 @@ impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
     /// - A position delete or deletion vector conflicts with the data file it references, by
     ///   `referenced_data_file` or by equal `file_path` bounds. Any other position delete
     ///   conflicts with every removed data file in its partition.
-    /// - An equality delete conflicts only when it would not apply to the added files, that is
+    /// - An equality delete conflicts when it would not apply to the added files, that is
     ///   when its data sequence number is not greater than theirs. With
     ///   [`set_new_data_file_sequence_number`](Self::set_new_data_file_sequence_number) set to the
-    ///   sequence number of `snapshot_id`, new equality deletes still apply and do not conflict.
+    ///   sequence number of `snapshot_id`, new equality deletes still apply to added files in the
+    ///   removed file's partition spec and do not conflict. A partition-scoped equality delete
+    ///   applies only to data files with its spec id and partition, so when an added file uses
+    ///   another spec, it conflicts in two cases: it applies to the removed file, or it does not
+    ///   apply to the removed file because the spec differs but applies to an added file. Java
+    ///   does not check equality deletes when the sequence number is pinned, so it accepts both.
     ///
     /// The commit fails with a non-retryable [`ErrorKind::PreconditionFailed`](crate::ErrorKind::PreconditionFailed) error that repeats
     /// [`CONFLICTING_DATA_FILE_CONTEXT_KEY`] once per conflicting data file.
@@ -836,10 +841,11 @@ fn is_new_delete(
             .is_none_or(|sequence_number| sequence_number > starting_sequence_number)
 }
 
-/// Paths of `replaced` data files that `delete` applies to and that the added data files would
-/// escape. Missing or incompatible metrics count as a possible match.
+/// Paths of `replaced` data files whose rows `delete` would remove differently once they move to
+/// the `added` data files. Missing or incompatible metrics count as a possible match.
 fn data_files_hit_by_new_delete<'a>(
     replaced: &'a [DataFile],
+    added: &[DataFile],
     delete: &ManifestEntry,
     added_data_sequence_number: i64,
 ) -> Vec<&'a str> {
@@ -847,6 +853,29 @@ fn data_files_hit_by_new_delete<'a>(
     let same_partition = |data_file: &DataFile| {
         data_file.partition_spec_id == delete_file.partition_spec_id
             && data_file.partition() == delete_file.partition()
+    };
+    let is_global = delete_file.partition().fields().is_empty();
+    let may_match = |file: &DataFile| {
+        crate::delete_file_index::can_contain_eq_deletes_for_file(file, delete_file)
+    };
+    let applies_to_added_data = delete
+        .sequence_number()
+        .is_some_and(|sequence_number| sequence_number > added_data_sequence_number);
+    let (added_outside_delete_spec, applies_to_some_added_file) = if delete_file.content_type()
+        == DataContentType::EqualityDeletes
+        && applies_to_added_data
+        && !is_global
+    {
+        (
+            added
+                .iter()
+                .any(|file| file.partition_spec_id != delete_file.partition_spec_id),
+            added
+                .iter()
+                .any(|file| same_partition(file) && may_match(file)),
+        )
+    } else {
+        (false, false)
     };
     let applies = |data_file: &DataFile| match delete_file.content_type() {
         // As in Java's `DeleteFileIndex` and iceberg-go: a delete for one file applies to that
@@ -860,13 +889,22 @@ fn data_files_hit_by_new_delete<'a>(
         },
         // An equality delete keeps applying to added data with a lower data sequence number. This
         // gives Java's `ignoreEqualityDeletes` result: no conflict when the added files keep the
-        // starting snapshot's sequence number, a conflict when they get a new one.
+        // starting snapshot's sequence number, a conflict when they get a new one. Unlike Java, a
+        // pinned rewrite into another partition spec conflicts, because the reader matches a
+        // partition-scoped equality delete by spec id: the delete can stop applying to the moved
+        // rows, or start applying to them.
         DataContentType::EqualityDeletes => {
-            delete
-                .sequence_number()
-                .is_none_or(|sequence_number| sequence_number <= added_data_sequence_number)
-                && (delete_file.partition().fields().is_empty() || same_partition(data_file))
-                && crate::delete_file_index::can_contain_eq_deletes_for_file(data_file, delete_file)
+            may_match(data_file)
+                && match (applies_to_added_data, is_global) {
+                    (false, true) => true,
+                    (false, false) => same_partition(data_file),
+                    (true, true) => false,
+                    (true, false) => {
+                        (same_partition(data_file) && added_outside_delete_spec)
+                            || (data_file.partition_spec_id != delete_file.partition_spec_id
+                                && applies_to_some_added_file)
+                    }
+                }
         }
         DataContentType::Data => false,
     };
@@ -949,6 +987,7 @@ impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
             .flat_map(|entry| {
                 data_files_hit_by_new_delete(
                     &self.removed_data_files,
+                    &self.added_data_files,
                     entry,
                     added_data_sequence_number,
                 )
@@ -5192,6 +5231,243 @@ mod tests {
                 (Ok(_), false) => {}
                 (Err(err), true)
                     if err.kind() == ErrorKind::PreconditionFailed
+                        && conflicting_paths(&err) == vec![CONFLICT_INPUT.to_string()] => {}
+                (result, expected) => failures.push(format!(
+                    "{name}: expected conflict={expected}, got {:?}",
+                    result.map(|_| "committed")
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Where a test file lives after the partition spec evolves from `identity(x)` (spec 0) to
+    /// `identity(y)` (spec 1). Spec 2 is unpartitioned, so its equality deletes are global.
+    #[derive(Clone, Copy, Debug)]
+    enum CrossSpecPartition {
+        X(i64),
+        Y(i64),
+        Unpartitioned,
+    }
+
+    impl CrossSpecPartition {
+        fn spec_id_and_partition(self) -> (i32, Struct) {
+            match self {
+                CrossSpecPartition::X(x) => (0, Struct::from_iter([Some(Literal::long(x))])),
+                CrossSpecPartition::Y(y) => (1, Struct::from_iter([Some(Literal::long(y))])),
+                CrossSpecPartition::Unpartitioned => (2, Struct::empty()),
+            }
+        }
+    }
+
+    fn cross_spec_file(
+        path: &str,
+        content: DataContentType,
+        partition: CrossSpecPartition,
+    ) -> DataFile {
+        let (spec_id, partition) = partition.spec_id_and_partition();
+        let mut builder = DataFileBuilder::default();
+        builder
+            .content(content)
+            .file_path(path.to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(10)
+            .partition_spec_id(spec_id)
+            .partition(partition);
+        if content == DataContentType::EqualityDeletes {
+            builder.equality_ids(Some(vec![1]));
+        }
+        builder.build().unwrap()
+    }
+
+    /// Commit the input under spec 0 at S0, evolve the default spec to spec 1, prepare a rewrite
+    /// from S0 that adds `replacements`, let another writer commit an equality delete in
+    /// `delete_partition`, then commit the rewrite.
+    async fn commit_cross_spec_rewrite_after_equality_delete(
+        pin_data_sequence_to_start: bool,
+        replacements: &[CrossSpecPartition],
+        delete_partition: CrossSpecPartition,
+    ) -> crate::Result<Table> {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let tx = Transaction::new(&table);
+        let table_s0 = tx
+            .fast_append()
+            .add_data_files([cross_spec_file(
+                CONFLICT_INPUT,
+                DataContentType::Data,
+                CrossSpecPartition::X(300),
+            )])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let s0 = table_s0.metadata().current_snapshot().unwrap().clone();
+
+        let evolve_spec = crate::TableCommit::builder()
+            .ident(table_s0.identifier().clone())
+            .requirements(vec![])
+            .updates(vec![
+                TableUpdate::AddSpec {
+                    spec: UnboundPartitionSpec::builder()
+                        .with_spec_id(1)
+                        .add_partition_field(2, "y", crate::spec::Transform::Identity)
+                        .unwrap()
+                        .build(),
+                },
+                TableUpdate::AddSpec {
+                    spec: UnboundPartitionSpec::builder().with_spec_id(2).build(),
+                },
+                TableUpdate::SetDefaultSpec { spec_id: 1 },
+            ])
+            .build();
+        let table_evolved = crate::Catalog::update_table(&catalog, evolve_spec)
+            .await
+            .unwrap();
+        assert_eq!(table_evolved.metadata().default_partition_spec_id(), 1);
+        assert!(
+            table_evolved
+                .metadata()
+                .partition_spec_by_id(2)
+                .unwrap()
+                .is_unpartitioned()
+        );
+
+        let rewrite_tx = Transaction::new(&table_evolved);
+        let mut action = super::ReplaceFilesAction::<Rewrite>::new()
+            .delete_files([cross_spec_file(
+                CONFLICT_INPUT,
+                DataContentType::Data,
+                CrossSpecPartition::X(300),
+            )])
+            .add_data_files(replacements.iter().enumerate().map(|(index, partition)| {
+                cross_spec_file(
+                    &format!("test/cross-spec-replacement-{index}.parquet"),
+                    DataContentType::Data,
+                    *partition,
+                )
+            }))
+            .set_check_file_existence(true)
+            .validate_from_snapshot_id(s0.snapshot_id());
+        if pin_data_sequence_to_start {
+            action = action.set_new_data_file_sequence_number(s0.sequence_number());
+        }
+        let rewrite_tx = action.apply(rewrite_tx).unwrap();
+
+        let tx = Transaction::new(&table_evolved);
+        tx.fast_append()
+            .add_data_files([cross_spec_file(
+                "test/concurrent-equality-delete.parquet",
+                DataContentType::EqualityDeletes,
+                delete_partition,
+            )])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        rewrite_tx.commit(&catalog).await
+    }
+
+    /// A rewrite that moves rows to another partition spec must not change which rows a new
+    /// equality delete removes. The reader applies a partition-scoped equality delete only to data
+    /// files with the same spec id and partition, so with a pinned data sequence number a new
+    /// delete can stop applying to the moved rows (they become visible again) or start applying
+    /// to them (they disappear). Both are conflicts.
+    #[tokio::test]
+    async fn test_rewrite_cross_spec_equality_delete_conflict_rules() {
+        use CrossSpecPartition::{Unpartitioned, X, Y};
+        let cases: [(&str, bool, &[CrossSpecPartition], CrossSpecPartition, bool); 10] = [
+            (
+                "pinned: input-spec delete does not apply to the output in a new spec",
+                true,
+                &[Y(7)],
+                X(300),
+                true,
+            ),
+            (
+                "pinned: output-spec delete would start to apply to the moved rows",
+                true,
+                &[Y(7)],
+                Y(7),
+                true,
+            ),
+            (
+                "pinned: input-spec delete with one of several outputs in a new spec",
+                true,
+                &[X(300), Y(7)],
+                X(300),
+                true,
+            ),
+            (
+                "pinned: output-spec delete in a partition with no output",
+                true,
+                &[Y(7)],
+                Y(8),
+                false,
+            ),
+            (
+                "pinned: input-spec delete in another partition",
+                true,
+                &[Y(7)],
+                X(301),
+                false,
+            ),
+            (
+                "pinned: input-spec delete with the output in the input spec",
+                true,
+                &[X(300)],
+                X(300),
+                false,
+            ),
+            (
+                "pinned: global delete applies to input and output",
+                true,
+                &[Y(7)],
+                Unpartitioned,
+                false,
+            ),
+            (
+                "pinned: input removed with no output",
+                true,
+                &[],
+                X(300),
+                false,
+            ),
+            (
+                "new sequence number: input-spec delete for the input",
+                false,
+                &[Y(7)],
+                X(300),
+                true,
+            ),
+            (
+                "new sequence number: output-spec delete is older than the output",
+                false,
+                &[Y(7)],
+                Y(7),
+                false,
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, pin, replacements, delete_partition, expect_conflict) in cases {
+            match (
+                commit_cross_spec_rewrite_after_equality_delete(
+                    pin,
+                    replacements,
+                    delete_partition,
+                )
+                .await,
+                expect_conflict,
+            ) {
+                (Ok(_), false) => {}
+                (Err(err), true)
+                    if err.kind() == ErrorKind::PreconditionFailed
+                        && !err.retryable()
                         && conflicting_paths(&err) == vec![CONFLICT_INPUT.to_string()] => {}
                 (result, expected) => failures.push(format!(
                     "{name}: expected conflict={expected}, got {:?}",
