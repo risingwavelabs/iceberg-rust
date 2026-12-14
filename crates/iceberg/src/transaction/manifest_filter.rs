@@ -27,7 +27,8 @@ use crate::error::Result;
 use crate::io::FileIO;
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, Manifest, ManifestContentType,
-    ManifestFile, ManifestStatus, ManifestWriter, ManifestWriterBuilder, PartitionSpec, Schema,
+    ManifestEntryRef, ManifestFile, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
+    PartitionSpec, PartitionSpecRef, Schema, SchemaRef,
 };
 use crate::transaction::snapshot::{
     DataFileIdentity, data_file_identity, format_data_file_identity,
@@ -113,6 +114,19 @@ impl ManifestWriterContext {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct FilteredFileRemoval {
+    entry: ManifestEntryRef,
+    pub(crate) schema: SchemaRef,
+    pub(crate) partition_spec: PartitionSpecRef,
+}
+
+impl FilteredFileRemoval {
+    pub(crate) fn file(&self) -> &DataFile {
+        self.entry.data_file()
+    }
+}
+
 /// Manager for filtering manifest files and handling delete operations
 pub struct ManifestFilterManager {
     /// Files or Puffin blobs to be deleted by identity.
@@ -130,7 +144,7 @@ pub struct ManifestFilterManager {
     filtered_manifest_to_deleted_files: HashMap<String, Vec<DataFileIdentity>>,
     /// Every file each filtered manifest marked deleted, including dangling deletes, so the
     /// snapshot summary can account for them
-    filtered_manifest_to_removed_files: HashMap<String, Vec<DataFile>>,
+    filtered_manifest_to_removed_files: HashMap<String, Vec<FilteredFileRemoval>>,
     ///    this is only being used for the DeleteManifestFilterManager to detect orphaned deletes for removed data file paths
     removed_data_file_path: HashSet<String>,
 
@@ -340,7 +354,7 @@ impl ManifestFilterManager {
         let mut removed_files = HashMap::new();
 
         // Create an output path for the filtered manifest using writer context
-        let partition_spec = manifest_meta_data.partition_spec.clone();
+        let partition_spec = Arc::new(manifest_meta_data.partition_spec);
 
         // Create the manifest writer using the writer context
         let mut writer = self.writer_context.new_manifest_writer(
@@ -350,12 +364,12 @@ impl ManifestFilterManager {
         )?;
 
         // Process each live entry in the manifest
-        for entry in &entries {
-            if !entry.is_alive() {
+        for entry_ref in &entries {
+            if !entry_ref.is_alive() {
                 continue;
             }
 
-            let entry = entry.as_ref();
+            let entry = entry_ref.as_ref();
             let file = entry.data_file();
 
             // Why an entry is removed matters, so keep the reasons separate.
@@ -400,7 +414,11 @@ impl ManifestFilterManager {
                     writer.add_delete_entry(entry.clone())?;
                     removed_files
                         .entry(identity.clone())
-                        .or_insert_with(|| file.clone());
+                        .or_insert_with(|| FilteredFileRemoval {
+                            entry: entry_ref.clone(),
+                            schema: manifest_meta_data.schema.clone(),
+                            partition_spec: partition_spec.clone(),
+                        });
 
                     // A dangling decision must not be promoted into `files_to_delete`: it is
                     // consulted for every later entry
@@ -491,7 +509,7 @@ impl ManifestFilterManager {
 
     /// Files that the filtered versions of `manifests` dropped, including dangling deletes,
     /// each listed once. Callers use this to count the removals in the snapshot summary.
-    pub(crate) fn removed_files(&self, manifests: &[ManifestFile]) -> Vec<DataFile> {
+    pub(crate) fn removed_files(&self, manifests: &[ManifestFile]) -> Vec<FilteredFileRemoval> {
         let mut seen = HashSet::new();
         manifests
             .iter()
@@ -500,7 +518,7 @@ impl ManifestFilterManager {
                     .get(manifest.manifest_path.as_str())
             })
             .flatten()
-            .filter(|file| seen.insert(data_file_identity(file)))
+            .filter(|removal| seen.insert(data_file_identity(removal.file())))
             .cloned()
             .collect()
     }

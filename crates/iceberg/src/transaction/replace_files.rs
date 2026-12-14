@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use uuid::Uuid;
 
+use super::manifest_filter::FilteredFileRemoval;
 use super::snapshot::{DefaultManifestProcess, SnapshotProducer, data_file_identity};
 use crate::error::Result;
 use crate::spec::{
@@ -358,7 +359,7 @@ struct PreparedRewriteFiles {
     deleted_entries: Vec<ManifestEntry>,
     /// Delete files the delete filter manager dropped while producing `output_manifests`,
     /// kept so a retry that reuses them still counts the removals in its summary.
-    filtered_delete_files: Vec<DataFile>,
+    filtered_delete_files: Vec<FilteredFileRemoval>,
     format_version: FormatVersion,
     last_sequence_number: i64,
 }
@@ -1227,8 +1228,9 @@ mod tests {
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
         MAIN_BRANCH, ManifestContentType, ManifestEntry, ManifestFile, ManifestListWriter,
-        ManifestStatus, ManifestWriterBuilder, Operation, Snapshot, SnapshotRef, SnapshotReference,
-        SnapshotRetention, Struct, Summary, TableProperties, UnboundPartitionSpec,
+        ManifestStatus, ManifestWriterBuilder, Operation, Schema, Snapshot, SnapshotRef,
+        SnapshotReference, SnapshotRetention, Struct, Summary, TableProperties,
+        UnboundPartitionSpec,
     };
     use crate::table::Table;
     #[cfg(feature = "encryption")]
@@ -3964,6 +3966,73 @@ mod tests {
         ]);
     }
 
+    #[tokio::test]
+    async fn test_rewrite_summary_counts_filtered_deletes_after_partition_column_drop() {
+        let table = make_v2_table_with_older_delete_files().await;
+        let metadata = table.metadata();
+        let schema = Schema::builder()
+            .with_fields(
+                metadata
+                    .current_schema()
+                    .as_struct()
+                    .fields()
+                    .iter()
+                    .filter(|field| field.name != "x")
+                    .cloned(),
+            )
+            .build()
+            .unwrap();
+        let metadata = metadata
+            .clone()
+            .into_builder(table.metadata_location().map(str::to_string))
+            .add_partition_spec(UnboundPartitionSpec::builder().build())
+            .unwrap()
+            .set_default_partition_spec(-1)
+            .unwrap()
+            .add_current_schema(schema)
+            .unwrap()
+            .set_properties(HashMap::from([(
+                TableProperties::PROPERTY_WRITE_PARTITION_SUMMARY_LIMIT.to_string(),
+                "1".to_string(),
+            )]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+        let added_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/compacted-unpartitioned.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .build()
+            .unwrap();
+
+        let action = Transaction::new(&table)
+            .rewrite_files()
+            .add_data_files([added_file]);
+        let snapshot = committed_snapshot(Arc::new(action).commit(&table).await.unwrap());
+
+        assert_eq!(delete_file_statuses(&table, &snapshot).await, vec![
+            ManifestStatus::Deleted,
+            ManifestStatus::Deleted
+        ]);
+        assert_summary_values(&snapshot, &[
+            ("removed-delete-files", "2"),
+            ("total-delete-files", "0"),
+            ("total-files-size", "100"),
+            ("changed-partition-count", "1"),
+        ]);
+        let partition = &snapshot.summary().additional_properties["partitions.x=300"];
+        assert!(
+            partition
+                .split(',')
+                .any(|metric| metric == "removed-delete-files=2")
+        );
+    }
+
     /// A retry that reuses the first attempt's manifests must still count the delete files
     /// the first attempt's filter dropped, since the reused manifests no longer contain them.
     #[tokio::test]
@@ -4673,7 +4742,7 @@ mod tests {
                     ("total-data-files".to_string(), "2".to_string()),
                     ("total-delete-files".to_string(), "2".to_string()),
                     ("total-records".to_string(), "20".to_string()),
-                    ("total-files-size".to_string(), "712".to_string()),
+                    ("total-files-size".to_string(), "328".to_string()),
                     ("total-position-deletes".to_string(), "2".to_string()),
                 ]
                 .into_iter()
@@ -4780,7 +4849,8 @@ mod tests {
             ("total-delete-files", "1"),
             ("total-position-deletes", "1"),
             ("total-data-files", "2"),
-            ("total-files-size", "556"),
+            ("removed-files-size", "164"),
+            ("total-files-size", "364"),
         ]);
 
         let action = Transaction::new(&table)
@@ -4822,10 +4892,11 @@ mod tests {
             (4, ManifestStatus::Deleted),
             (68, ManifestStatus::Existing),
         ]);
-        // An explicitly removed DV is also dropped by the filter; count it only once.
         assert_summary_values(snapshot, &[
             ("removed-delete-files", "1"),
+            ("removed-files-size", "64"),
             ("total-delete-files", "1"),
+            ("total-files-size", "264"),
         ]);
     }
 

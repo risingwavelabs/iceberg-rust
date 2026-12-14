@@ -32,6 +32,7 @@ use crate::spec::{
     Transform, UNASSIGNED_SEQUENCE_NUMBER, update_snapshot_summaries,
 };
 use crate::table::Table;
+use crate::transaction::manifest_filter::FilteredFileRemoval;
 use crate::transaction::{
     ActionCommit, MANIFEST_MERGE_ENABLED, MANIFEST_MIN_MERGE_COUNT,
     MANIFEST_MIN_MERGE_COUNT_DEFAULT, MANIFEST_TARGET_SIZE_BYTES,
@@ -864,7 +865,7 @@ impl<'a> SnapshotProducer<'a> {
     pub(crate) fn prepare_summary<OP: SnapshotProduceOperation>(
         &self,
         snapshot_produce_operation: &OP,
-        filtered_delete_files: &[DataFile],
+        filtered_delete_files: &[FilteredFileRemoval],
     ) -> Result<Summary> {
         let table_metadata = self.table.metadata_ref();
 
@@ -945,11 +946,12 @@ impl<'a> SnapshotProducer<'a> {
             }
         }
 
-        for delete_file in filtered_delete_files {
+        for removal in filtered_delete_files {
+            // Historical partition specs may reference columns missing from the current schema.
             summary_collector.remove_file(
-                delete_file,
-                table_metadata.current_schema().clone(),
-                partition_spec(delete_file)?,
+                removal.file(),
+                removal.schema.clone(),
+                removal.partition_spec.clone(),
             );
         }
 
@@ -979,17 +981,20 @@ impl<'a> SnapshotProducer<'a> {
     /// example because they are older than every live data file or reference only a removed
     /// data file. Delete files this producer removes explicitly are already counted by
     /// [`Self::prepare_summary`], so they are left out.
-    pub(crate) fn filtered_delete_files(&self, manifests: &[ManifestFile]) -> Vec<DataFile> {
+    pub(crate) fn filtered_delete_files(
+        &self,
+        manifests: &[ManifestFile],
+    ) -> Vec<FilteredFileRemoval> {
         let Some(filter) = &self.delete_filter_manager else {
             return vec![];
         };
         filter
             .removed_files(manifests)
             .into_iter()
-            .filter(|file| {
+            .filter(|removal| {
                 !self
                     .removed_delete_file_identities
-                    .contains(&data_file_identity(file))
+                    .contains(&data_file_identity(removal.file()))
             })
             .collect()
     }
