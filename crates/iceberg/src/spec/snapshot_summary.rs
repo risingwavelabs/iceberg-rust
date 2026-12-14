@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use itertools::Itertools;
 
-use super::{DataContentType, DataFile, PartitionSpecRef};
+use super::{DataContentType, DataFile, DataFileFormat, PartitionSpecRef};
 use crate::spec::{ManifestContentType, ManifestFile, Operation, SchemaRef, Summary};
 use crate::{Error, ErrorKind, Result};
 
@@ -223,8 +223,20 @@ struct UpdateMetrics {
 }
 
 impl UpdateMetrics {
+    fn content_size(data_file: &DataFile) -> u64 {
+        if data_file.content_type() == DataContentType::PositionDeletes
+            && data_file.file_format() == DataFileFormat::Puffin
+            && let Some(blob_size) = data_file
+                .content_size_in_bytes()
+                .and_then(|size| u64::try_from(size).ok())
+        {
+            return blob_size;
+        }
+        data_file.file_size_in_bytes()
+    }
+
     fn add_file(&mut self, data_file: &DataFile) {
-        self.added_file_size += data_file.file_size_in_bytes;
+        self.added_file_size += Self::content_size(data_file);
         match data_file.content_type() {
             DataContentType::Data => {
                 self.added_data_files += 1;
@@ -244,7 +256,7 @@ impl UpdateMetrics {
     }
 
     fn remove_file(&mut self, data_file: &DataFile) {
-        self.removed_file_size += data_file.file_size_in_bytes;
+        self.removed_file_size += Self::content_size(data_file);
         match data_file.content_type() {
             DataContentType::Data => {
                 self.removed_data_files += 1;
@@ -607,9 +619,38 @@ mod tests {
 
     use super::*;
     use crate::spec::{
-        DataFileFormat, Datum, Literal, NestedField, PartitionSpec, PrimitiveType, Schema, Struct,
+        DataFileBuilder, Datum, Literal, NestedField, PartitionSpec, PrimitiveType, Schema, Struct,
         Transform, Type, UnboundPartitionField,
     };
+
+    #[test]
+    fn test_snapshot_summary_counts_deletion_vector_blob_sizes() {
+        let schema = Arc::new(Schema::builder().build().unwrap());
+        let spec = Arc::new(PartitionSpec::unpartition_spec());
+        let make_dv = |referenced_data_file: &str, offset, size| {
+            DataFileBuilder::default()
+                .content(DataContentType::PositionDeletes)
+                .file_path("test/shared.puffin".to_string())
+                .file_format(DataFileFormat::Puffin)
+                .file_size_in_bytes(256)
+                .record_count(1)
+                .referenced_data_file(Some(referenced_data_file.to_string()))
+                .content_offset(Some(offset))
+                .content_size_in_bytes(Some(size))
+                .build()
+                .unwrap()
+        };
+        let first = make_dv("test/first.parquet", 4, 64);
+        let second = make_dv("test/second.parquet", 68, 32);
+        let mut collector = SnapshotSummaryCollector::default();
+        collector.add_file(&first, schema.clone(), spec.clone());
+        collector.add_file(&second, schema.clone(), spec.clone());
+        collector.remove_file(&first, schema, spec);
+
+        let summary = collector.build();
+        assert_eq!(summary[ADDED_FILE_SIZE], "96");
+        assert_eq!(summary[REMOVED_FILE_SIZE], "64");
+    }
 
     #[test]
     fn test_update_snapshot_summaries_append() {
