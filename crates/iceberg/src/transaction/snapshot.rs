@@ -32,6 +32,7 @@ use crate::spec::{
     Transform, UNASSIGNED_SEQUENCE_NUMBER, update_snapshot_summaries,
 };
 use crate::table::Table;
+use crate::transaction::manifest_filter::FilteredFileRemoval;
 use crate::transaction::{
     ActionCommit, MANIFEST_MERGE_ENABLED, MANIFEST_MIN_MERGE_COUNT,
     MANIFEST_MIN_MERGE_COUNT_DEFAULT, MANIFEST_TARGET_SIZE_BYTES,
@@ -864,6 +865,7 @@ impl<'a> SnapshotProducer<'a> {
     pub(crate) fn prepare_summary<OP: SnapshotProduceOperation>(
         &self,
         snapshot_produce_operation: &OP,
+        filtered_delete_files: &[FilteredFileRemoval],
     ) -> Result<Summary> {
         let table_metadata = self.table.metadata_ref();
 
@@ -944,6 +946,15 @@ impl<'a> SnapshotProducer<'a> {
             }
         }
 
+        for removal in filtered_delete_files {
+            // Historical partition specs may reference columns missing from the current schema.
+            summary_collector.remove_file(
+                removal.file(),
+                removal.schema.clone(),
+                removal.partition_spec.clone(),
+            );
+        }
+
         let previous_snapshot = table_metadata.snapshot_for_ref(&self.target_branch);
 
         // User-supplied snapshot properties are applied first, then the computed
@@ -964,6 +975,28 @@ impl<'a> SnapshotProducer<'a> {
         // added by this commit. The producer already collected the exact removed files above, so
         // all replace-files operations must roll summaries forward incrementally.
         update_snapshot_summaries(summary, previous_snapshot.map(|s| s.summary()), false)
+    }
+
+    /// Delete files that the delete filter manager dropped from `manifests` on its own, for
+    /// example because they are older than every live data file or reference only a removed
+    /// data file. Delete files this producer removes explicitly are already counted by
+    /// [`Self::prepare_summary`], so they are left out.
+    pub(crate) fn filtered_delete_files(
+        &self,
+        manifests: &[ManifestFile],
+    ) -> Vec<FilteredFileRemoval> {
+        let Some(filter) = &self.delete_filter_manager else {
+            return vec![];
+        };
+        filter
+            .removed_files(manifests)
+            .into_iter()
+            .filter(|removal| {
+                !self
+                    .removed_delete_file_identities
+                    .contains(&data_file_identity(removal.file()))
+            })
+            .collect()
     }
 
     fn generate_manifest_list_file_path(&self, attempt: i64) -> Result<String> {
@@ -991,8 +1024,9 @@ impl<'a> SnapshotProducer<'a> {
         let manifests = self
             .prepare_manifests(&snapshot_produce_operation, &process)
             .await?;
+        let filtered_delete_files = self.filtered_delete_files(&manifests);
         let summary = self
-            .prepare_summary(&snapshot_produce_operation)
+            .prepare_summary(&snapshot_produce_operation, &filtered_delete_files)
             .map_err(|err| {
                 Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.")
                     .with_source(err)

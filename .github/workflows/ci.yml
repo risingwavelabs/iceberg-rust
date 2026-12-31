@@ -183,6 +183,17 @@ jobs:
       - name: Build
         run: cargo build -p iceberg --no-default-features
 
+      - name: Build storage-opendal with native-tls and no bundled signing crypto
+        shell: bash
+        run: |
+          features=opendal-s3,opendal-gcs,opendal-azdls,opendal-reqwest-native-tls
+          cargo build -p iceberg-storage-opendal --no-default-features --features "$features"
+          for pkg in rustls reqsign-crypto-rustcrypto; do
+            if cargo tree -p iceberg-storage-opendal --no-default-features --features "$features" -e normal -i "$pkg" 2>/dev/null | grep -q .; then
+              echo "$pkg is in the dependency graph" && exit 1
+            fi
+          done
+
   tests:
     needs: lint
     runs-on: ubuntu-latest

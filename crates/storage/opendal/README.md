@@ -82,6 +82,34 @@ async fn main() -> iceberg::Result<()> {
 }
 ```
 
+## TLS and request signing
+
+| Feature Flag                 | Default | Description                                                  |
+| ---------------------------- | ------- | ------------------------------------------------------------ |
+| `opendal-reqwest-rustls`     | ✅      | HTTP transport on reqwest with Rustls                        |
+| `opendal-reqwest-native-tls` |         | HTTP transport on reqwest with the platform TLS library      |
+| `opendal-reqsign-rustcrypto` | ✅      | Signs S3, GCS and Azure requests with the RustCrypto provider |
+
+Features are additive. Enabling `opendal-reqwest-native-tls` alone keeps Rustls
+in the build; to remove Rustls or RustCrypto, set `default-features = false`
+and list the features you need:
+
+```toml
+iceberg-storage-opendal = { version = "x.y.z", default-features = false, features = [
+    "opendal-s3",
+    "opendal-reqwest-native-tls",
+] }
+```
+
+Without `opendal-reqsign-rustcrypto`, install a reqsign `CryptoProvider` for the
+process before building a `FileIO`. Otherwise signed requests fail with
+`ConfigInvalid`:
+
+```rust,ignore
+opendal::reqsign_core::crypto::install_default(my_crypto_provider)
+    .expect("crypto provider installed once");
+```
+
 ## Runtime credentials
 
 S3, ADLS and GCS use the same `iceberg::io::StorageCredentialProvider` interface.

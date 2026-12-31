@@ -150,7 +150,7 @@ pub(crate) fn s3_config_build(
         .bucket(bucket);
 
     if let Some(provider) = credentials {
-        builder = builder.credential_provider_chain(ProvideCredentialChain::new().push(
+        builder = builder.credential_provider(ProvideCredentialChain::new().push(
             VendedS3CredentialProvider(VendedCredentialSource {
                 provider: provider.clone(),
                 location: path.to_string(),

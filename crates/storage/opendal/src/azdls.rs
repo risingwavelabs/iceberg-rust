@@ -208,13 +208,12 @@ fn azdls_config_build(
     }
     builder = builder.filesystem(&path.filesystem);
     if let Some(provider) = credentials {
-        builder =
-            builder.credential_provider_chain(reqsign_core::ProvideCredentialChain::new().push(
-                VendedAzdlsCredentialProvider(VendedCredentialSource {
-                    provider: provider.clone(),
-                    location: location.to_string(),
-                }),
-            ));
+        builder = builder.credential_provider(reqsign_core::ProvideCredentialChain::new().push(
+            VendedAzdlsCredentialProvider(VendedCredentialSource {
+                provider: provider.clone(),
+                location: location.to_string(),
+            }),
+        ));
     }
 
     opendal::Operator::new(builder).map_err(from_opendal_error)
