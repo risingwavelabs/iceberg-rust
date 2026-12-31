@@ -757,11 +757,11 @@ pub mod tests {
     };
     use crate::scan::{FileScanTask, TableScanBuilder};
     use crate::spec::{
-        DEFAULT_SCHEMA_NAME_MAPPING, DataContentType, DataFileBuilder, DataFileFormat, Datum,
-        FormatVersion, Literal, MAIN_BRANCH, ManifestEntry, ManifestFile, ManifestListWriter,
-        ManifestStatus, ManifestWriterBuilder, NestedField, Operation, PartitionSpec,
-        PrimitiveType, Schema, Snapshot, Struct, StructType, Summary, TableMetadata,
-        TableMetadataBuilder, Type, UnboundPartitionSpec,
+        DEFAULT_SCHEMA_NAME_MAPPING, DataContentType, DataFile, DataFileBuilder, DataFileFormat,
+        Datum, FormatVersion, Literal, MAIN_BRANCH, ManifestEntry, ManifestFile,
+        ManifestListWriter, ManifestStatus, ManifestWriterBuilder, NestedField, Operation,
+        PartitionSpec, PrimitiveType, Schema, Snapshot, SortOrder, Struct, StructType, Summary,
+        TableMetadata, TableMetadataBuilder, Transform, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::test_runtime;
@@ -4124,5 +4124,264 @@ pub mod tests {
             })
             .collect();
         assert_eq!(y, (1100..1200).collect::<Vec<i64>>());
+    }
+
+    /// Commits `files` in one manifest that is written with the current schema of the table.
+    async fn commit_files(table: &Table, files: Vec<DataFile>) -> Table {
+        let metadata = table.metadata();
+        let sequence_number = metadata.last_sequence_number() + 1;
+        let location = format!("memory:///promotion/{}", Uuid::new_v4());
+
+        let writer = ManifestWriterBuilder::new(
+            table
+                .file_io()
+                .new_output(format!("{location}/manifest.avro"))
+                .unwrap(),
+            Some(sequence_number),
+            metadata.current_schema().clone(),
+            metadata.default_partition_spec().as_ref().clone(),
+        );
+        let mut writer = if files[0].content_type() == DataContentType::Data {
+            writer.build_v2_data()
+        } else {
+            writer.build_v2_deletes()
+        };
+        for file in files {
+            writer.add_file(file, sequence_number).unwrap();
+        }
+        let manifest = writer.write_manifest_file().await.unwrap();
+
+        let mut manifests = match metadata.current_snapshot() {
+            Some(snapshot) => table
+                .manifest_list_reader(snapshot)
+                .load()
+                .await
+                .unwrap()
+                .entries()
+                .to_vec(),
+            None => vec![],
+        };
+        manifests.push(manifest);
+        let manifest_list = format!("{location}/manifest_list.avro");
+        let parent_snapshot_id = metadata.current_snapshot_id();
+        let mut list_writer = ManifestListWriter::v2(
+            table
+                .file_io()
+                .new_output(&manifest_list)
+                .unwrap()
+                .writer()
+                .await
+                .unwrap(),
+            sequence_number,
+            parent_snapshot_id,
+            sequence_number,
+        );
+        list_writer.add_manifests(manifests.into_iter()).unwrap();
+        list_writer.close().await.unwrap();
+
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(sequence_number)
+            .with_parent_snapshot_id(parent_snapshot_id)
+            .with_sequence_number(sequence_number)
+            .with_timestamp_ms(metadata.last_updated_ms + 1)
+            .with_schema_id(metadata.current_schema_id())
+            .with_manifest_list(manifest_list)
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .build();
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata.clone(), None)
+            .set_branch_snapshot(snapshot, MAIN_BRANCH)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    /// Partition values are stored with the type that the source column had when the manifest was
+    /// written. After the column is promoted, old data files must still be found by partition
+    /// filters and matched with new delete files.
+    async fn check_scan_after_partition_source_promotion(
+        transform: Transform,
+        (old_type, old_value): (PrimitiveType, Literal),
+        (new_type, new_value): (PrimitiveType, Literal),
+        filter_value: Datum,
+    ) {
+        let schema = |source_type| {
+            Schema::builder()
+                .with_fields([
+                    NestedField::optional(1, "part", Type::Primitive(source_type)).into(),
+                ])
+                .build()
+                .unwrap()
+        };
+        let file = |path: &str, content, partition: &Literal| {
+            DataFileBuilder::default()
+                .content(content)
+                .file_path(path.to_string())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(100)
+                .record_count(1)
+                .partition_spec_id(0)
+                .partition(Struct::from_iter([Some(partition.clone())]))
+                .equality_ids((content == DataContentType::EqualityDeletes).then(|| vec![1]))
+                .build()
+                .unwrap()
+        };
+
+        let old_schema = schema(old_type);
+        let spec = PartitionSpec::builder(old_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("part", "part_value", transform)
+            .unwrap()
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            old_schema,
+            spec,
+            SortOrder::unsorted_order(),
+            "memory:///promotion".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = Table::builder()
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["db", "promotion"]).unwrap())
+            .file_io(FileIO::new_with_memory())
+            .runtime(test_runtime())
+            .build()
+            .unwrap();
+
+        let table = commit_files(&table, vec![file(
+            "data",
+            DataContentType::Data,
+            &old_value,
+        )])
+        .await;
+        let table = commit_files(&table, vec![
+            file("old-pos", DataContentType::PositionDeletes, &old_value),
+            file("old-eq", DataContentType::EqualityDeletes, &old_value),
+        ])
+        .await;
+        let metadata = TableMetadataBuilder::new_from_metadata(table.metadata().clone(), None)
+            .add_current_schema(schema(new_type))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+        let table = commit_files(&table, vec![
+            file("new-pos", DataContentType::PositionDeletes, &new_value),
+            file("new-eq", DataContentType::EqualityDeletes, &new_value),
+        ])
+        .await;
+
+        let filtered = table
+            .scan()
+            .with_filter(Reference::new("part").equal_to(filter_value));
+        let mut plans = vec![];
+        for scan in [table.scan(), filtered] {
+            let tasks: Vec<FileScanTask> = scan
+                .build()
+                .unwrap()
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            plans.push(
+                tasks
+                    .into_iter()
+                    .map(|task| {
+                        let mut deletes: Vec<_> = task
+                            .deletes
+                            .into_iter()
+                            .map(|file| file.file_path)
+                            .collect();
+                        deletes.sort_unstable();
+                        (task.partition.unwrap(), deletes)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        let expected = vec![(
+            Struct::from_iter([Some(new_value)]),
+            ["new-eq", "new-pos", "old-eq", "old-pos"]
+                .map(String::from)
+                .to_vec(),
+        )];
+        assert_eq!(
+            plans,
+            [expected.clone(), expected],
+            "[unfiltered, filtered]"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_int_to_long() {
+        check_scan_after_partition_source_promotion(
+            Transform::Identity,
+            (PrimitiveType::Int, Literal::int(1)),
+            (PrimitiveType::Long, Literal::long(1)),
+            Datum::long(1),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_truncated_int_to_long() {
+        check_scan_after_partition_source_promotion(
+            Transform::Truncate(10),
+            (PrimitiveType::Int, Literal::int(10)),
+            (PrimitiveType::Long, Literal::long(10)),
+            Datum::long(15),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_bucketed_int_to_long() {
+        // The buckets of an int and of the equal long are the same, and are always ints.
+        check_scan_after_partition_source_promotion(
+            Transform::Bucket(16),
+            (PrimitiveType::Int, Literal::int(3)),
+            (PrimitiveType::Long, Literal::int(3)),
+            Datum::long(34),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_float_to_double() {
+        check_scan_after_partition_source_promotion(
+            Transform::Identity,
+            (PrimitiveType::Float, Literal::float(0.1)),
+            (PrimitiveType::Double, Literal::double(0.1f32)),
+            Datum::double(0.1f32),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_decimal_precision() {
+        let decimal = |precision| PrimitiveType::Decimal {
+            precision,
+            scale: 2,
+        };
+        check_scan_after_partition_source_promotion(
+            Transform::Identity,
+            (decimal(9), Literal::decimal(123)),
+            (decimal(18), Literal::decimal(123)),
+            Datum::decimal_from_str("1.23").unwrap(),
+        )
+        .await;
     }
 }

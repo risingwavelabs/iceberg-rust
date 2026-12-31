@@ -635,6 +635,21 @@ impl Literal {
         }
     }
 
+    /// Promotes the value to `ty` if Iceberg allows this promotion and it changes the
+    /// representation of the value. Otherwise, returns the value unchanged.
+    pub(crate) fn promote(self, ty: &Type) -> Self {
+        match (&self, ty) {
+            (Self::Primitive(PrimitiveLiteral::Int(v)), Type::Primitive(PrimitiveType::Long)) => {
+                Self::long(*v)
+            }
+            (
+                Self::Primitive(PrimitiveLiteral::Float(v)),
+                Type::Primitive(PrimitiveType::Double),
+            ) => Self::double(v.0),
+            _ => self,
+        }
+    }
+
     /// Converting iceberg value to json value.
     ///
     /// See [this spec](https://iceberg.apache.org/spec/#json-single-value-serialization) for reference.

@@ -165,13 +165,13 @@ impl PartitionSpec {
             .iter()
             .enumerate()
             .map(|(i, field)| {
-                let value = data[i].as_ref();
+                let field_type = &field_types[i].field_type;
+                // Values from old manifests can have the type from before a type promotion.
+                let value = data[i].clone().map(|value| value.promote(field_type));
                 form_urlencoded::Serializer::new(String::new())
                     .append_pair(
                         &field.name,
-                        &field
-                            .transform
-                            .to_human_string(&field_types[i].field_type, value),
+                        &field.transform.to_human_string(field_type, value.as_ref()),
                     )
                     .finish()
             })
