@@ -518,6 +518,7 @@ mod test {
 
     use crate::Result;
     use crate::expr::visitors::manifest_evaluator::ManifestEvaluator;
+    use crate::expr::visitors::promotion_cases::PromotedColumn;
     use crate::expr::{
         BinaryExpression, Bind, Predicate, PredicateOperator, Reference, SetExpression,
         UnaryExpression,
@@ -1579,6 +1580,24 @@ mod test {
             "Should read: simple predicate without NOT works by default"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_promoted_column() -> Result<()> {
+        for column in PromotedColumn::all() {
+            let manifest_file = create_manifest_file(vec![FieldSummary {
+                contains_null: false,
+                contains_nan: None,
+                lower_bound: Some((column.file_value)(10).to_bytes()?),
+                upper_bound: Some((column.file_value)(20).to_bytes()?),
+            }]);
+            for (filter, matches) in column.filters() {
+                let message = format!("{filter} on {}", column.file_type);
+                let evaluator = ManifestEvaluator::builder(filter).build();
+                assert_eq!(evaluator.eval(&manifest_file)?, matches, "{message}");
+            }
+        }
         Ok(())
     }
 }

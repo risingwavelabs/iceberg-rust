@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cmp::Ordering;
+
 use fnv::FnvHashSet;
 
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
@@ -72,12 +74,20 @@ impl<'a> StrictMetricsEvaluator<'a> {
         self.data_file.value_counts.get(&field_id)
     }
 
-    fn lower_bound(&self, field_id: i32) -> Option<&Datum> {
-        self.data_file.lower_bounds.get(&field_id)
+    fn lower_bound(&self, reference: &BoundReference) -> Option<Datum> {
+        let field = reference.field();
+        self.data_file
+            .lower_bounds
+            .get(&field.id)?
+            .promote_to(field.field_type.as_primitive_type()?)
     }
 
-    fn upper_bound(&self, field_id: i32) -> Option<&Datum> {
-        self.data_file.upper_bounds.get(&field_id)
+    fn upper_bound(&self, reference: &BoundReference) -> Option<Datum> {
+        let field = reference.field();
+        self.data_file
+            .upper_bounds
+            .get(&field.id)?
+            .promote_to(field.field_type.as_primitive_type()?)
     }
 
     fn contains_nans_only(&self, field_id: i32) -> bool {
@@ -114,7 +124,7 @@ impl<'a> StrictMetricsEvaluator<'a> {
         &mut self,
         reference: &BoundReference,
         datum: &Datum,
-        cmp_fn: fn(&Datum, &Datum) -> bool,
+        matches: fn(Ordering) -> bool,
         use_lower_bound: bool,
     ) -> Result<bool> {
         let field_id = reference.field().id;
@@ -124,13 +134,13 @@ impl<'a> StrictMetricsEvaluator<'a> {
         }
 
         let bound = if use_lower_bound {
-            self.lower_bound(field_id)
+            self.lower_bound(reference)
         } else {
-            self.upper_bound(field_id)
+            self.upper_bound(reference)
         };
 
         if let Some(bound) = bound
-            && cmp_fn(bound, datum)
+            && bound.partial_cmp(datum).is_some_and(matches)
         {
             return ROWS_MUST_MATCH;
         }
@@ -226,7 +236,7 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::lt, false)
+        self.visit_inequality(reference, datum, Ordering::is_lt, false)
     }
 
     fn less_than_or_eq(
@@ -235,7 +245,7 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::le, false)
+        self.visit_inequality(reference, datum, Ordering::is_le, false)
     }
 
     fn greater_than(
@@ -244,15 +254,13 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        let field_id = reference.field().id;
-
-        if let Some(lower) = self.lower_bound(field_id)
+        if let Some(lower) = self.lower_bound(reference)
             && lower.is_nan()
         {
             return ROWS_MIGHT_NOT_MATCH;
         }
 
-        self.visit_inequality(reference, datum, PartialOrd::gt, true)
+        self.visit_inequality(reference, datum, Ordering::is_gt, true)
     }
 
     fn greater_than_or_eq(
@@ -261,7 +269,7 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::ge, true)
+        self.visit_inequality(reference, datum, Ordering::is_ge, true)
     }
 
     fn eq(
@@ -276,7 +284,8 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
             return ROWS_MIGHT_NOT_MATCH;
         }
 
-        if let (Some(lower), Some(upper)) = (self.lower_bound(field_id), self.upper_bound(field_id))
+        if let (Some(lower), Some(upper)) =
+            (self.lower_bound(reference), self.upper_bound(reference))
         {
             // For an equality predicate to hold strictly, we must have:
             //     lower == literal.value == upper.
@@ -302,20 +311,20 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
             return ROWS_MUST_MATCH;
         }
 
-        if let Some(lower) = self.lower_bound(field_id) {
+        if let Some(lower) = self.lower_bound(reference) {
             if lower.is_nan() {
                 return ROWS_MIGHT_NOT_MATCH;
             }
-            if lower.literal() > datum.literal() {
+            if lower.gt(datum) {
                 return ROWS_MUST_MATCH;
             }
         }
 
-        if let Some(upper) = self.upper_bound(field_id) {
+        if let Some(upper) = self.upper_bound(reference) {
             if upper.is_nan() {
                 return ROWS_MIGHT_NOT_MATCH;
             }
-            if upper.literal() < datum.literal() {
+            if upper.lt(datum) {
                 return ROWS_MUST_MATCH;
             }
         }
@@ -353,9 +362,10 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
             return ROWS_MIGHT_NOT_MATCH;
         }
 
-        if let (Some(lower), Some(upper)) = (self.lower_bound(field_id), self.upper_bound(field_id))
+        if let (Some(lower), Some(upper)) =
+            (self.lower_bound(reference), self.upper_bound(reference))
         {
-            if !literals.contains(lower) || !literals.contains(upper) || lower != upper {
+            if !literals.contains(&lower) || !literals.contains(&upper) || lower != upper {
                 return ROWS_MIGHT_NOT_MATCH;
             }
 
@@ -379,19 +389,19 @@ impl BoundPredicateVisitor for StrictMetricsEvaluator<'_> {
 
         let mut filtered_literals = literals.clone();
 
-        if let Some(lower) = self.lower_bound(field_id) {
+        if let Some(lower) = self.lower_bound(reference) {
             if lower.is_nan() {
                 return ROWS_MIGHT_NOT_MATCH;
             }
 
-            filtered_literals.retain(|val| lower <= val);
+            filtered_literals.retain(|val| !lower.gt(val));
             if filtered_literals.is_empty() {
                 return ROWS_MUST_MATCH;
             }
         }
 
-        if let Some(upper) = self.upper_bound(field_id) {
-            filtered_literals.retain(|val| *val <= *upper);
+        if let Some(upper) = self.upper_bound(reference) {
+            filtered_literals.retain(|val| !upper.lt(val));
             if filtered_literals.is_empty() {
                 return ROWS_MUST_MATCH;
             }
@@ -413,6 +423,7 @@ mod test {
         Eq, GreaterThan, GreaterThanOrEq, In, IsNan, IsNull, LessThan, LessThanOrEq, NotEq, NotIn,
         NotNan, NotNull, NotStartsWith, StartsWith,
     };
+    use crate::expr::visitors::promotion_cases::PromotedColumn;
     use crate::expr::visitors::strict_metrics_evaluator::StrictMetricsEvaluator;
     use crate::expr::{
         BinaryExpression, Bind, BoundPredicate, Predicate, Reference, SetExpression,
@@ -1539,5 +1550,34 @@ mod test {
             !result,
             "Strict eval: notInStr on column start with nan should be false"
         );
+    }
+
+    #[test]
+    fn test_promoted_column() {
+        for column in PromotedColumn::all() {
+            let v = column.value;
+            let a = || Reference::new("a");
+            let eval = |lower, upper, filter| {
+                let mut file = get_test_file_eq();
+                file.lower_bounds = HashMap::from([(1, (column.file_value)(lower))]);
+                file.upper_bounds = HashMap::from([(1, (column.file_value)(upper))]);
+                StrictMetricsEvaluator::eval(&column.bind(filter), &file).unwrap()
+            };
+            for (filter, all_match) in [
+                (a().less_than(v(25)), true),
+                (a().less_than(v(20)), false),
+                (a().greater_than(v(5)), true),
+                (a().greater_than(v(10)), false),
+                (a().not_equal_to(v(25)), true),
+                (a().not_equal_to(v(15)), false),
+                (a().is_not_in([v(5), v(25)]), true),
+                (a().is_not_in([v(15), v(25)]), false),
+            ] {
+                let message = format!("{filter} on {}", column.file_type);
+                assert_eq!(eval(10, 20, filter), all_match, "{message}");
+            }
+            assert!(eval(10, 10, a().equal_to(v(10))));
+            assert!(eval(10, 10, a().is_in([v(10), v(11)])));
+        }
     }
 }
