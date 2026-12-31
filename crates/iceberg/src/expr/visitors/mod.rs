@@ -77,8 +77,8 @@ pub(crate) mod promotion_cases {
                 )
             }
             vec![
-                Self::new(Datum::int, |v| Datum::long(v)),
-                Self::new(|v| Datum::float(v as f32), |v| Datum::double(v)),
+                Self::new(Datum::int, Datum::long),
+                Self::new(|v| Datum::float(v as f32), Datum::double),
                 Self::new(|v| decimal(v, 9), |v| decimal(v, 18)),
             ]
         }

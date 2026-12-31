@@ -92,7 +92,7 @@ pub struct FileScanTask {
     /// The format of the file to scan.
     pub data_file_format: DataFileFormat,
 
-    /// The schema of the file to scan.
+    /// The schema of the scan. The file can have been written with another one.
     pub schema: SchemaRef,
     /// The field ids to project.
     pub project_field_ids: Vec<i32>,

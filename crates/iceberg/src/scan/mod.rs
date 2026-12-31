@@ -42,7 +42,9 @@ use crate::metadata_columns::{
 };
 use crate::partitioning::compute_unified_partition_type;
 use crate::runtime::Runtime;
-use crate::spec::{DEFAULT_SCHEMA_NAME_MAPPING, DataContentType, NameMapping, SnapshotRef};
+use crate::spec::{
+    DEFAULT_SCHEMA_NAME_MAPPING, DataContentType, NameMapping, SchemaRef, SnapshotRef,
+};
 use crate::table::Table;
 use crate::util::available_parallelism;
 use crate::util::snapshot::ancestors_of;
@@ -61,6 +63,8 @@ pub struct TableScanBuilder<'a> {
     from_snapshot_id: Option<i64>,
     // Inclusive upper bound for an incremental scan.
     to_snapshot_id: Option<i64>,
+    // Defaults to none which means the schema of the scanned snapshot
+    schema: Option<SchemaRef>,
     batch_size: Option<usize>,
     case_sensitive: bool,
     filter: Option<Predicate>,
@@ -81,6 +85,7 @@ impl<'a> TableScanBuilder<'a> {
             snapshot_id: None,
             from_snapshot_id: None,
             to_snapshot_id: None,
+            schema: None,
             batch_size: None,
             case_sensitive: true,
             filter: None,
@@ -157,6 +162,18 @@ impl<'a> TableScanBuilder<'a> {
     /// snapshots are not returned.
     pub fn to_snapshot_id(mut self, snapshot_id: i64) -> Self {
         self.to_snapshot_id = Some(snapshot_id);
+        self
+    }
+
+    /// Set the schema of the scan. When not set, it uses the schema of the
+    /// scanned snapshot.
+    ///
+    /// Column names and the filter are resolved in this schema, and the rows are
+    /// returned with it. A schema change does not create a snapshot, so a read of
+    /// the latest data should pass the current schema of the table. Time travel
+    /// should keep the schema of its snapshot.
+    pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+        self.schema = Some(schema);
         self
     }
 
@@ -286,7 +303,10 @@ impl<'a> TableScanBuilder<'a> {
             ));
         }
 
-        let schema = snapshot.schema(self.table.metadata())?;
+        let schema = match self.schema {
+            Some(schema) => schema,
+            None => snapshot.schema(self.table.metadata())?,
+        };
 
         // Check that all column names exist in the schema (skip reserved columns).
         if let Some(column_names) = self.column_names.as_ref() {
@@ -716,6 +736,7 @@ pub mod tests {
         Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, RunArray,
         StringArray,
     };
+    use arrow_select::concat::concat_batches;
     use futures::{TryStreamExt, stream};
     use minijinja::value::Value;
     use minijinja::{AutoEscape, Environment, context};
@@ -734,7 +755,7 @@ pub mod tests {
         RESERVED_COL_NAME_POS, RESERVED_COL_NAME_SPEC_ID, RESERVED_FIELD_ID_DELETE_FILE_PATH,
         RESERVED_FIELD_ID_DELETE_FILE_POS, RESERVED_FIELD_ID_POS,
     };
-    use crate::scan::FileScanTask;
+    use crate::scan::{FileScanTask, TableScanBuilder};
     use crate::spec::{
         DEFAULT_SCHEMA_NAME_MAPPING, DataContentType, DataFileBuilder, DataFileFormat, Datum,
         FormatVersion, Literal, MAIN_BRANCH, ManifestEntry, ManifestFile, ManifestListWriter,
@@ -2422,6 +2443,113 @@ pub mod tests {
             .collect();
         values.sort_unstable();
         values
+    }
+
+    /// Changes the current schema of the table without a new snapshot: drops the
+    /// column `dropped` and adds the optional long column `added`.
+    fn change_schema(table: &Table, dropped: Option<&str>, added: &str) -> Table {
+        let metadata = table.metadata();
+        let schema = metadata.current_schema();
+        let mut fields = schema.as_struct().fields().to_vec();
+        fields.retain(|field| Some(field.name.as_str()) != dropped);
+        fields.push(Arc::new(NestedField::optional(
+            schema.highest_field_id() + 1,
+            added,
+            Type::Primitive(PrimitiveType::Long),
+        )));
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata.clone(), None)
+            .add_current_schema(Schema::builder().with_fields(fields).build().unwrap())
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    async fn read_batch(scan: TableScanBuilder<'_>) -> RecordBatch {
+        let batches: Vec<_> = scan
+            .build()
+            .unwrap()
+            .to_arrow()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_scan_with_schema_reads_added_column() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let rows = read_batch(fixture.table.scan().select(["y"]))
+            .await
+            .num_rows();
+        let table = change_schema(&fixture.table, None, "added");
+
+        // The schema of the snapshot does not have the column.
+        assert!(table.scan().select(["added"]).build().is_err());
+
+        let batch = read_batch(
+            table
+                .scan()
+                .with_schema(table.metadata().current_schema().clone())
+                .select(["y", "added"])
+                .with_filter(Reference::new("added").is_null()),
+        )
+        .await;
+        assert_eq!(batch.num_rows(), rows);
+        assert_eq!(batch.column_by_name("y").unwrap().null_count(), 0);
+        assert_eq!(batch.column_by_name("added").unwrap().null_count(), rows);
+    }
+
+    #[tokio::test]
+    async fn test_scan_with_schema_reads_reused_column_name() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let table = change_schema(&fixture.table, Some("i64"), "i64");
+
+        // The snapshot still reads the dropped column.
+        let old = read_batch(table.scan().select(["i64"])).await;
+        assert_eq!(old.column(0).null_count(), 0);
+
+        // The new column has the same name, but none of the old values.
+        let new = read_batch(
+            table
+                .scan()
+                .with_schema(table.metadata().current_schema().clone())
+                .select(["i64"])
+                .with_filter(Reference::new("i64").is_null()),
+        )
+        .await;
+        assert_eq!(new.num_rows(), old.num_rows());
+        assert_eq!(new.column(0).null_count(), old.num_rows());
+    }
+
+    #[tokio::test]
+    async fn test_scan_with_schema_skips_files() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let table = change_schema(&fixture.table, None, "added");
+        let schema = table.metadata().current_schema().clone();
+
+        // The two files have the partition values x = 100 and x = 300.
+        let tasks: Vec<_> = table
+            .scan()
+            .with_schema(schema.clone())
+            .with_filter(Reference::new("x").greater_than(Datum::long(200)))
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].data_file_path.ends_with("/3.parquet"));
+        assert_eq!(tasks[0].schema, schema);
     }
 
     #[tokio::test]
