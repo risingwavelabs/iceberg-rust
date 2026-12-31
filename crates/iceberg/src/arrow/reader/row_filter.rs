@@ -218,9 +218,11 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        ArrayRef, Float64Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        Array, ArrayRef, Date32Array, Decimal128Array, Float32Array, Float64Array, Int32Array,
+        Int64Array, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use arrow_select::concat::{concat, concat_batches};
     use futures::TryStreamExt;
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::basic::Compression;
@@ -236,8 +238,8 @@ mod tests {
     use crate::io::FileIO;
     use crate::scan::{FileScanTask, FileScanTaskDeleteFile, FileScanTaskStream};
     use crate::spec::{
-        DataContentType, DataFileFormat, Datum, Literal, NestedField, PrimitiveType, Schema,
-        SchemaRef, Type,
+        DataContentType, DataFileFormat, Datum, Literal, NestedField, PrimitiveLiteral,
+        PrimitiveType, Schema, SchemaRef, Type,
     };
 
     async fn test_perform_read(
@@ -1571,5 +1573,132 @@ mod tests {
             err.to_string().contains("Missing required field: r"),
             "{err}"
         );
+    }
+
+    /// Data files and equality delete files keep the type that a column had when they were
+    /// written, so either of them can have the type before a promotion.
+    #[tokio::test]
+    async fn test_promoted_column_filter_and_equality_deletes() {
+        let decimal = |precision| {
+            Arc::new(
+                Decimal128Array::from(vec![10, 20, 30])
+                    .with_precision_and_scale(precision, 1)
+                    .unwrap(),
+            ) as ArrayRef
+        };
+        let day = 86_400_000_000;
+        let cases: Vec<(ArrayRef, ArrayRef, Datum)> = vec![
+            (
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Datum::long(3_000_000_000i64),
+            ),
+            (
+                Arc::new(Float32Array::from(vec![0.1, 0.2, 0.3])),
+                Arc::new(Float64Array::from_iter_values(
+                    [0.1f32, 0.2, 0.3].map(f64::from),
+                )),
+                Datum::double(0.35),
+            ),
+            (
+                decimal(9),
+                decimal(18),
+                Datum::new(
+                    PrimitiveType::Decimal {
+                        precision: 18,
+                        scale: 1,
+                    },
+                    PrimitiveLiteral::Int128(10_000_000_000),
+                ),
+            ),
+            (
+                Arc::new(Date32Array::from(vec![1, 2, 3])),
+                Arc::new(TimestampMicrosecondArray::from(vec![day, 2 * day, 3 * day])),
+                Datum::timestamp_micros(3 * day + 1),
+            ),
+        ];
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        for (old, new, upper) in cases {
+            let dir = TempDir::new().unwrap();
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_schema_id(1)
+                    .with_fields(vec![
+                        NestedField::optional(1, "v", Type::Primitive(upper.data_type().clone()))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+            let write = |name: &str, column: ArrayRef| {
+                let field = id_field("v", column.data_type().clone(), true, 1);
+                let schema = Arc::new(ArrowSchema::new(vec![field]));
+                write_batch(
+                    &dir,
+                    name,
+                    RecordBatch::try_new(schema, vec![column]).unwrap(),
+                )
+            };
+            let old_file = write("old", old.clone());
+            let new_file = write("new", new.clone());
+            let old_delete = write("old-delete", old.slice(1, 1));
+            let new_delete = write("new-delete", new.slice(1, 1));
+
+            for (data, delete) in [
+                (&old_file, None),
+                (&old_file, Some(&new_delete)),
+                (&old_file, Some(&old_delete)),
+                (&new_file, Some(&old_delete)),
+            ] {
+                let mut task = FileScanTask::builder()
+                    .with_file_size_in_bytes(std::fs::metadata(data).unwrap().len())
+                    .with_start(0)
+                    .with_length(0)
+                    .with_data_file_path(data.clone())
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(schema.clone())
+                    .with_project_field_ids(vec![1])
+                    .with_predicate(Some(
+                        Reference::new("v")
+                            .less_than(upper.clone())
+                            .bind(schema.clone(), true)
+                            .unwrap(),
+                    ))
+                    .with_case_sensitive(true)
+                    .build();
+                task.deletes = delete
+                    .map(|path| FileScanTaskDeleteFile {
+                        file_path: path.clone(),
+                        file_type: DataContentType::EqualityDeletes,
+                        partition_spec_id: 0,
+                        equality_ids: Some(vec![1]),
+                        file_size_in_bytes: std::fs::metadata(path).unwrap().len(),
+                        file_format: DataFileFormat::Parquet,
+                        referenced_data_file: None,
+                        content_offset: None,
+                        content_size_in_bytes: None,
+                        record_count: None,
+                        sequence_number: 0,
+                        key_metadata: None,
+                    })
+                    .into_iter()
+                    .collect();
+                let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+                let batches = reader
+                    .clone()
+                    .read(tasks)
+                    .unwrap()
+                    .stream()
+                    .try_collect::<Vec<RecordBatch>>()
+                    .await
+                    .unwrap();
+                let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+                let expected = match delete {
+                    None => new.clone(),
+                    Some(_) => concat(&[&new.slice(0, 1), &new.slice(2, 1)]).unwrap(),
+                };
+                assert_eq!(batch.column(0), &expected, "{data} {delete:?}");
+            }
+        }
     }
 }
