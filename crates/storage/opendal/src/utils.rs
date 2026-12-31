@@ -95,6 +95,19 @@ fn service_error_code(e: &opendal::Error) -> Option<String> {
     })
 }
 
+/// The kind of an error that a conditional write can expect, or `None` for any other failure.
+pub(crate) fn conditional_write_error_kind(e: &opendal::Error) -> Option<iceberg::ErrorKind> {
+    match e.kind() {
+        opendal::ErrorKind::ConditionNotMatch => Some(iceberg::ErrorKind::PreconditionFailed),
+        opendal::ErrorKind::Unsupported => Some(iceberg::ErrorKind::FeatureUnsupported),
+        // Some S3-compatible stores reject the condition with this code.
+        _ if service_error_code(e).as_deref() == Some("NotImplemented") => {
+            Some(iceberg::ErrorKind::FeatureUnsupported)
+        }
+        _ => None,
+    }
+}
+
 fn service_error_message(e: &opendal::Error, code: &str) -> Option<String> {
     if CREDENTIAL_SERVICE_ERROR_CODES.contains(&code) {
         return None;
@@ -399,6 +412,26 @@ mod tests {
             r#"Parts { status: 403, version: HTTP/1.1, headers: {"authorization": "secret-header"} }"#,
         )
         .set_source(std::io::Error::other("secret-source"))
+    }
+
+    #[test]
+    fn conditional_write_errors_tell_existing_files_from_missing_support() {
+        let error = |kind| opendal::Error::new(kind, "");
+        assert_eq!(
+            conditional_write_error_kind(&error(opendal::ErrorKind::ConditionNotMatch)),
+            Some(iceberg::ErrorKind::PreconditionFailed)
+        );
+        for unsupported in [
+            error(opendal::ErrorKind::Unsupported),
+            s3_storage_error("NotImplemented", "A header is not implemented"),
+        ] {
+            assert_eq!(
+                conditional_write_error_kind(&unsupported),
+                Some(iceberg::ErrorKind::FeatureUnsupported)
+            );
+        }
+        let denied = s3_storage_error("AccessDenied", "NotImplemented");
+        assert_eq!(conditional_write_error_kind(&denied), None);
     }
 
     #[test]

@@ -441,6 +441,13 @@ impl OutputFile {
         self.storage.write(&self.path, bs).await
     }
 
+    /// Create a new output file with given bytes, only if the file does not exist.
+    ///
+    /// See [`Storage::write_if_not_exists`] for the errors.
+    pub async fn write_if_not_exists(&self, bs: Bytes) -> Result<()> {
+        self.storage.write_if_not_exists(&self.path, bs).await
+    }
+
     /// Creates output file for continuous writing.
     ///
     /// # Notes
