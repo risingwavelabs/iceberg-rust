@@ -288,6 +288,10 @@ impl Storage for OpenDalResolvingStorage {
         self.resolve(path)?.write(path, bs).await
     }
 
+    async fn write_if_not_exists(&self, path: &str, bs: Bytes) -> Result<()> {
+        self.resolve(path)?.write_if_not_exists(path, bs).await
+    }
+
     async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
         self.resolve(path)?.writer(path).await
     }

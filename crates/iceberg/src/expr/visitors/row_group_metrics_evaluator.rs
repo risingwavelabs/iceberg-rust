@@ -17,6 +17,7 @@
 
 //! Evaluates Parquet Row Group metrics
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use fnv::FnvHashSet;
@@ -155,7 +156,7 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         &mut self,
         reference: &BoundReference,
         datum: &Datum,
-        cmp_fn: fn(&Datum, &Datum) -> bool,
+        matches: fn(Ordering) -> bool,
         use_lower_bound: bool,
     ) -> Result<bool> {
         let field_id = reference.field().id;
@@ -177,7 +178,7 @@ impl<'a> RowGroupMetricsEvaluator<'a> {
         }?;
 
         if let Some(bound) = bound {
-            if cmp_fn(&bound, datum) {
+            if bound.partial_cmp(datum).is_none_or(matches) {
                 return ROW_GROUP_MIGHT_MATCH;
             }
 
@@ -255,7 +256,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::lt, true)
+        self.visit_inequality(reference, datum, Ordering::is_lt, true)
     }
 
     fn less_than_or_eq(
@@ -264,7 +265,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::le, true)
+        self.visit_inequality(reference, datum, Ordering::is_le, true)
     }
 
     fn greater_than(
@@ -273,7 +274,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::gt, false)
+        self.visit_inequality(reference, datum, Ordering::is_gt, false)
     }
 
     fn greater_than_or_eq(
@@ -282,7 +283,7 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::ge, false)
+        self.visit_inequality(reference, datum, Ordering::is_ge, false)
     }
 
     fn eq(

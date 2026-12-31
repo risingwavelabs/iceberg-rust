@@ -64,6 +64,24 @@ impl<'a> ExpressionEvaluatorVisitor<'a> {
     fn new(partition: &'a Struct) -> Self {
         Self { partition }
     }
+
+    /// Applies `matches` to the partition value of the reference, or returns `if_null`.
+    ///
+    /// The partition value has the type that the column had when the file was written. If it
+    /// cannot be compared with the current type, the file might match.
+    fn compare(
+        &self,
+        reference: &BoundReference,
+        if_null: bool,
+        matches: impl Fn(&Datum) -> bool,
+    ) -> Result<bool> {
+        let Some(datum) = reference.accessor().get(self.partition)? else {
+            return Ok(if_null);
+        };
+        Ok(datum
+            .promote_to(reference.accessor().r#type())
+            .is_none_or(|datum| matches(&datum)))
+    }
 }
 
 impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
@@ -130,10 +148,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum < literal),
-            None => Ok(false),
-        }
+        self.compare(reference, false, |datum| datum < literal)
     }
 
     fn less_than_or_eq(
@@ -142,10 +157,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum <= literal),
-            None => Ok(false),
-        }
+        self.compare(reference, false, |datum| datum <= literal)
     }
 
     fn greater_than(
@@ -154,10 +166,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum > literal),
-            None => Ok(false),
-        }
+        self.compare(reference, false, |datum| datum > literal)
     }
 
     fn greater_than_or_eq(
@@ -166,10 +175,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum >= literal),
-            None => Ok(false),
-        }
+        self.compare(reference, false, |datum| datum >= literal)
     }
 
     fn eq(
@@ -178,10 +184,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum == literal),
-            None => Ok(false),
-        }
+        self.compare(reference, false, |datum| datum == literal)
     }
 
     fn not_eq(
@@ -190,10 +193,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum != literal),
-            None => Ok(true),
-        }
+        self.compare(reference, true, |datum| datum != literal)
     }
 
     fn starts_with(
@@ -227,10 +227,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         literals: &FnvHashSet<Datum>,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(literals.contains(&datum)),
-            None => Ok(false),
-        }
+        self.compare(reference, false, |datum| literals.contains(datum))
     }
 
     fn not_in(
@@ -239,10 +236,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         literals: &FnvHashSet<Datum>,
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
-        match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(!literals.contains(&datum)),
-            None => Ok(true),
-        }
+        self.compare(reference, true, |datum| !literals.contains(datum))
     }
 }
 
@@ -257,6 +251,7 @@ mod tests {
     use super::ExpressionEvaluator;
     use crate::Result;
     use crate::expr::visitors::inclusive_projection::InclusiveProjection;
+    use crate::expr::visitors::promotion_cases::PromotedColumn;
     use crate::expr::{
         BinaryExpression, Bind, BoundPredicate, Predicate, PredicateOperator, Reference,
         UnaryExpression, predicate,
@@ -804,6 +799,55 @@ mod tests {
 
         assert!(result);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_promoted_column() -> Result<()> {
+        for column in PromotedColumn::all() {
+            let v = column.value;
+            let a = || Reference::new("a");
+            let (spec, _) = create_partition_spec(v(0).data_type().clone())?;
+            let mut file = create_data_file_float();
+            file.partition = Struct::from_iter([Some(Literal::from((column.file_value)(10)))]);
+            for (filter, matches) in [
+                (a().less_than(v(15)), true),
+                (a().less_than(v(10)), false),
+                (a().less_than_or_equal_to(v(10)), true),
+                (a().greater_than(v(5)), true),
+                (a().greater_than(v(10)), false),
+                (a().greater_than_or_equal_to(v(10)), true),
+                (a().equal_to(v(10)), true),
+                (a().equal_to(v(15)), false),
+                (a().not_equal_to(v(10)), false),
+                (a().is_in([v(10), v(15)]), true),
+                (a().is_in([v(15), v(16)]), false),
+                (a().is_not_in([v(10), v(15)]), false),
+            ] {
+                let message = format!("{filter} on {}", column.file_type);
+                let filter = column.bind(filter);
+                let evaluator =
+                    create_expression_evaluator(spec.clone(), &column.schema, &filter, true)?;
+                assert_eq!(evaluator.eval(&file)?, matches, "{message}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_incomparable_partition_value_might_match() -> Result<()> {
+        // The spec allows a promotion from date to timestamp, which is not supported here.
+        let (spec, schema) = create_partition_spec(PrimitiveType::Timestamp)?;
+        let mut file = create_data_file_float();
+        file.partition = Struct::from_iter([Some(Literal::date(1))]);
+        for filter in [
+            Reference::new("a").equal_to(Datum::timestamp_micros(86_400_000_000)),
+            Reference::new("a").greater_than(Datum::timestamp_micros(0)),
+        ] {
+            let filter = filter.bind(schema.clone(), true)?;
+            let evaluator = create_expression_evaluator(spec.clone(), &schema, &filter, true)?;
+            assert!(evaluator.eval(&file)?, "{filter}");
+        }
         Ok(())
     }
 }

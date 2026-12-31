@@ -1173,6 +1173,42 @@ impl RuntimeStorage {
         writer.close().await
     }
 
+    async fn write_if_not_exists_with_options(
+        &self,
+        path: &str,
+        bytes: Bytes,
+        options: &OpenDalStorageOptions,
+        operator_cache: Option<&OperatorCache>,
+    ) -> Result<()> {
+        if self.uses_append_mode() {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Conditional writes are not supported for storages that write by appending",
+            ));
+        }
+        let (operator, relative_path) =
+            self.create_operator_with_options(&path, options, operator_cache)?;
+        let mut kind = None;
+        let result = self
+            .io(async {
+                operator
+                    .write_with(relative_path, bytes)
+                    .if_not_exists(true)
+                    .await
+                    .inspect_err(|error| kind = utils::conditional_write_error_kind(error))
+            })
+            .await;
+        match (result, kind) {
+            (Ok(_), _) => Ok(()),
+            (Err(error), None) => Err(error),
+            (Err(error), Some(kind)) => Err(Error::new(
+                kind,
+                format!("Conditional write failed: {path}"),
+            )
+            .with_source(error)),
+        }
+    }
+
     async fn writer_with_options(
         &self,
         path: &str,
@@ -1566,6 +1602,17 @@ impl Storage for ConfiguredOpenDalStorage {
     async fn write(&self, path: &str, bytes: Bytes) -> Result<()> {
         self.storage
             .write_with_options(path, bytes, &self.options, Some(&self.operator_cache))
+            .await
+    }
+
+    async fn write_if_not_exists(&self, path: &str, bytes: Bytes) -> Result<()> {
+        self.storage
+            .write_if_not_exists_with_options(
+                path,
+                bytes,
+                &self.options,
+                Some(&self.operator_cache),
+            )
             .await
     }
 
@@ -2591,6 +2638,25 @@ mod tests {
             storage.read("memory:/configured.txt").await.unwrap(),
             Bytes::from_static(b"configured")
         );
+    }
+
+    #[cfg(feature = "opendal-memory")]
+    #[tokio::test]
+    async fn test_write_if_not_exists() {
+        let storage = OpenDalStorageFactory::memory()
+            .build_configured(&StorageConfig::new())
+            .unwrap();
+        let path = "memory:/new.txt";
+        storage
+            .write_if_not_exists(path, Bytes::from_static(b"first"))
+            .await
+            .unwrap();
+        let error = storage
+            .write_if_not_exists(path, Bytes::from_static(b"second"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PreconditionFailed);
+        assert_eq!(storage.read(path).await.unwrap(), "first");
     }
 
     #[test]

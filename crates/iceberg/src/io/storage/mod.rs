@@ -32,7 +32,7 @@ pub use local_fs::{LocalFsStorage, LocalFsStorageFactory};
 pub use memory::{MemoryStorage, MemoryStorageFactory};
 
 use super::{FileMetadata, FileRead, FileWrite, InputFile, ListEntry, OutputFile};
-use crate::Result;
+use crate::{Error, ErrorKind, Result};
 
 /// Trait for storage operations in Iceberg.
 ///
@@ -84,6 +84,19 @@ pub trait Storage: Debug + Send + Sync {
 
     /// Write bytes to an output path
     async fn write(&self, path: &str, bs: Bytes) -> Result<()>;
+
+    /// Write bytes to an output path only if no file exists there. The check and the write
+    /// are one atomic operation, so at most one of several concurrent writers succeeds.
+    ///
+    /// Fails with [`ErrorKind::PreconditionFailed`] if the file exists, and with
+    /// [`ErrorKind::FeatureUnsupported`] if the storage has no such operation. If a response is
+    /// lost and the write is retried, the existing file can be the one this call has written.
+    async fn write_if_not_exists(&self, path: &str, _bs: Bytes) -> Result<()> {
+        Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            format!("Conditional writes are not supported by this storage: {path}"),
+        ))
+    }
 
     /// Get FileWrite from a path
     async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>>;
@@ -154,8 +167,8 @@ pub trait StorageFactory: Debug + Send + Sync {
         _config: &StorageConfig,
         _credential_provider: Arc<dyn super::StorageCredentialProvider>,
     ) -> Result<Arc<dyn Storage>> {
-        Err(crate::Error::new(
-            crate::ErrorKind::FeatureUnsupported,
+        Err(Error::new(
+            ErrorKind::FeatureUnsupported,
             "Storage factory does not support runtime credentials",
         ))
     }

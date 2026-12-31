@@ -124,14 +124,34 @@ impl ManifestFileContext {
 
         let manifest = object_cache.get_manifest(&manifest_file).await?;
 
+        // Cached entries are shared, so copy them only if the type of a partition source column has
+        // changed since the manifest was written.
+        let manifest_schema = &manifest.metadata().schema;
+        let changed_spec = partition_spec.as_ref().filter(|spec| {
+            spec.fields().iter().any(|field| {
+                manifest_schema
+                    .field_by_id(field.source_id)
+                    .map(|source| &source.field_type)
+                    != snapshot_schema
+                        .field_by_id(field.source_id)
+                        .map(|source| &source.field_type)
+            })
+        });
+
         for manifest_entry in manifest
             .entries()
             .iter()
             .filter(|entry| entry_filter.matches(entry))
         {
+            let mut manifest_entry = manifest_entry.clone();
+            if let Some(spec) = changed_spec {
+                Arc::make_mut(&mut manifest_entry)
+                    .data_file
+                    .promote_partition(spec, &snapshot_schema)?;
+            }
+
             let manifest_entry_context = ManifestEntryContext {
-                // TODO: refactor to avoid the expensive ManifestEntry clone
-                manifest_entry: manifest_entry.clone(),
+                manifest_entry,
                 expression_evaluator_cache: expression_evaluator_cache.clone(),
                 field_ids: field_ids.clone(),
                 partition_spec_id: manifest_file.partition_spec_id,
@@ -201,6 +221,7 @@ pub(crate) struct PlanContext {
     pub snapshot: SnapshotRef,
 
     pub table_metadata: TableMetadataRef,
+    /// The schema of the scan, see `TableScanBuilder::with_schema`.
     pub snapshot_schema: SchemaRef,
     pub case_sensitive: bool,
     pub predicate: Option<Arc<Predicate>>,

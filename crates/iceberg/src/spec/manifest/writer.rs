@@ -574,6 +574,11 @@ impl ManifestWriter {
             }
         }
 
+        for entry in &mut self.manifest_entries {
+            entry
+                .data_file
+                .promote_partition(&self.metadata.partition_spec, table_schema)?;
+        }
         let partition_summary = self.construct_partition_summaries(&partition_type)?;
         // Write manifest entries
         for entry in std::mem::take(&mut self.manifest_entries) {
@@ -691,7 +696,10 @@ mod tests {
 
     use super::*;
     use crate::io::FileIO;
-    use crate::spec::{DataFileFormat, Manifest, NestedField, PrimitiveType, Schema, Struct, Type};
+    use crate::spec::{
+        DataFileBuilder, DataFileFormat, Literal, Manifest, NestedField, PrimitiveType, Schema,
+        Struct, Transform, Type,
+    };
 
     #[tokio::test]
     async fn test_add_delete_existing() {
@@ -1087,5 +1095,77 @@ mod tests {
             (0.7..=1.4).contains(&ratio),
             "estimate {estimated} should stay calibrated to actual length {actual}, ratio {ratio:.3}"
         );
+    }
+
+    /// Entries of old manifests carry partition values of the type that the source column had
+    /// before it was promoted. Rewriting them with the current schema must promote the values.
+    #[tokio::test]
+    async fn test_write_partition_values_from_before_promotion() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields([
+                    NestedField::optional(1, "a", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "b", Type::Primitive(PrimitiveType::Double)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("a", "a", Transform::Identity)
+            .unwrap()
+            .add_partition_field("b", "b", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let io = FileIO::new_with_memory();
+        let path = "memory:///manifest.avro";
+        let mut writer = ManifestWriterBuilder::new(
+            io.new_output(path).unwrap(),
+            Some(1),
+            schema,
+            partition_spec,
+        )
+        .build_v2_data();
+        for partition in [
+            [Some(Literal::int(1)), Some(Literal::float(0.5))],
+            [Some(Literal::long(2)), Some(Literal::double(1.5))],
+            [None, None],
+        ] {
+            let file = DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path("data".to_string())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(100)
+                .record_count(1)
+                .partition_spec_id(0)
+                .partition(Struct::from_iter(partition))
+                .build()
+                .unwrap();
+            writer.add_existing_file(file, 1, 1, Some(1)).unwrap();
+        }
+        let manifest_file = writer.write_manifest_file().await.unwrap();
+
+        let summaries = manifest_file.partitions.unwrap();
+        assert_eq!(
+            summaries[0].lower_bound,
+            Some(Datum::long(1).to_bytes().unwrap())
+        );
+        assert_eq!(
+            summaries[1].lower_bound,
+            Some(Datum::double(0.5).to_bytes().unwrap())
+        );
+        let manifest =
+            Manifest::parse_avro(&io.new_input(path).unwrap().read().await.unwrap()).unwrap();
+        let partitions: Vec<_> = manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.data_file().partition().clone())
+            .collect();
+        assert_eq!(partitions, [
+            Struct::from_iter([Some(Literal::long(1)), Some(Literal::double(0.5))]),
+            Struct::from_iter([Some(Literal::long(2)), Some(Literal::double(1.5))]),
+            Struct::from_iter([None, None]),
+        ]);
     }
 }

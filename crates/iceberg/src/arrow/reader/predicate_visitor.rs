@@ -27,18 +27,19 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type};
 use arrow_array::{Array, ArrayRef, BooleanArray, Datum as ArrowDatum, RecordBatch, Scalar};
 use arrow_buffer::BooleanBuffer;
-use arrow_cast::cast::cast;
+use arrow_cast::cast::{CastOptions, cast_with_options};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::{ArrowError, DataType, TimeUnit};
 use arrow_string::like::starts_with;
 use fnv::FnvHashSet;
 use parquet::schema::types::SchemaDescriptor;
 
-use crate::arrow::get_arrow_datum;
+use crate::arrow::value::create_primitive_array_repeated;
+use crate::arrow::{get_arrow_datum, type_to_arrow_type};
 use crate::error::Result;
 use crate::expr::visitors::bound_predicate_visitor::BoundPredicateVisitor;
 use crate::expr::{BoundPredicate, BoundReference};
-use crate::spec::Datum;
+use crate::spec::{Datum, Literal, PrimitiveLiteral};
 use crate::{Error, ErrorKind};
 
 /// A visitor to collect field ids from bound predicates.
@@ -206,41 +207,97 @@ pub(super) struct PredicateConverter<'a> {
     pub(super) column_indices: &'a Vec<usize>,
 }
 
-impl PredicateConverter<'_> {
-    /// When visiting a bound reference, we return index of the leaf column in the
-    /// required column indices which is used to project the column in the record batch.
-    /// Return None if the field id is not found in the column map, which is possible
-    /// due to schema evolution.
-    fn bound_reference(&mut self, reference: &BoundReference) -> Result<Option<usize>> {
-        // The leaf column's index in Parquet schema.
-        if let Some(column_idx) = self.column_map.get(&reference.field().id) {
-            if self.parquet_schema.get_column_root(*column_idx).is_group() {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    format!(
-                        "Leaf column `{}` in predicates isn't a root column in Parquet schema.",
-                        reference.field().name
-                    ),
-                ));
+/// Where a predicate reads its column: a projected batch column, or a per-row
+/// constant for a field the file does not carry.
+enum ColumnSource {
+    Batch {
+        index: usize,
+        /// The current type of the column. The file can have the type before a promotion.
+        data_type: DataType,
+    },
+    Constant {
+        data_type: DataType,
+        value: Option<PrimitiveLiteral>,
+    },
+}
+
+impl ColumnSource {
+    fn column(&self, batch: &RecordBatch) -> std::result::Result<ArrayRef, ArrowError> {
+        match self {
+            Self::Batch { index, data_type } => {
+                let column = project_column(batch, *index)?;
+                if is_narrower(column.data_type(), data_type) {
+                    cast_exact(&column, data_type)
+                } else {
+                    Ok(column)
+                }
             }
-
-            // The leaf column's index in the required column indices.
-            let index = self
-                .column_indices
-                .iter()
-                .position(|&idx| idx == *column_idx)
-                .ok_or(Error::new(
-                    ErrorKind::DataInvalid,
-                    format!(
-                "Leaf column `{}` in predicates cannot be found in the required column indices.",
-                reference.field().name
-            ),
-                ))?;
-
-            Ok(Some(index))
-        } else {
-            Ok(None)
+            Self::Constant { data_type, value } => {
+                create_primitive_array_repeated(data_type, value, batch.num_rows())
+                    .map_err(|e| ArrowError::ExternalError(Box::new(e)))
+            }
         }
+    }
+}
+
+impl PredicateConverter<'_> {
+    /// A field the file does not carry evaluates against its initial default, else
+    /// null: the value the projected batch carries for it.
+    fn bound_reference(&mut self, reference: &BoundReference) -> Result<ColumnSource> {
+        let field = reference.field();
+        let Some(column_idx) = self.column_map.get(&field.id) else {
+            let value = match &field.initial_default {
+                Some(Literal::Primitive(value)) => Some(value.clone()),
+                Some(_) => {
+                    return Err(Error::new(
+                        ErrorKind::FeatureUnsupported,
+                        format!(
+                            "Predicate on missing column `{}` with a non-primitive initial default",
+                            field.name
+                        ),
+                    ));
+                }
+                None if field.required => {
+                    return Err(Error::new(
+                        ErrorKind::DataInvalid,
+                        format!("Missing required field: {}", field.name),
+                    ));
+                }
+                None => None,
+            };
+            return Ok(ColumnSource::Constant {
+                data_type: type_to_arrow_type(&field.field_type)?,
+                value,
+            });
+        };
+
+        if self.parquet_schema.get_column_root(*column_idx).is_group() {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "Leaf column `{}` in predicates isn't a root column in Parquet schema.",
+                    field.name
+                ),
+            ));
+        }
+
+        // The leaf column's index in the required column indices.
+        let index = self
+            .column_indices
+            .iter()
+            .position(|&idx| idx == *column_idx)
+            .ok_or(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "Leaf column `{}` in predicates cannot be found in the required column indices.",
+                    field.name
+                ),
+            ))?;
+
+        Ok(ColumnSource::Batch {
+            index,
+            data_type: type_to_arrow_type(&field.field_type)?,
+        })
     }
 
     /// Build an Arrow predicate that always returns true.
@@ -353,15 +410,11 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         reference: &BoundReference,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            Ok(Box::new(move |batch| {
-                let column = project_column(&batch, idx)?;
-                is_null(&column)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_true()
-        }
+        let source = self.bound_reference(reference)?;
+        Ok(Box::new(move |batch| {
+            let column = source.column(&batch)?;
+            is_null(&column)
+        }))
     }
 
     fn not_null(
@@ -369,15 +422,11 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         reference: &BoundReference,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            Ok(Box::new(move |batch| {
-                let column = project_column(&batch, idx)?;
-                is_not_null(&column)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+        let source = self.bound_reference(reference)?;
+        Ok(Box::new(move |batch| {
+            let column = source.column(&batch)?;
+            is_not_null(&column)
+        }))
     }
 
     fn is_nan(
@@ -385,15 +434,11 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         reference: &BoundReference,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            Ok(Box::new(move |batch| {
-                let column = project_column(&batch, idx)?;
-                compute_is_nan(&column)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+        let source = self.bound_reference(reference)?;
+        Ok(Box::new(move |batch| {
+            let column = source.column(&batch)?;
+            compute_is_nan(&column)
+        }))
     }
 
     fn not_nan(
@@ -401,16 +446,12 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         reference: &BoundReference,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            Ok(Box::new(move |batch| {
-                let column = project_column(&batch, idx)?;
-                let is_nan = compute_is_nan(&column)?;
-                not(&is_nan)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_true()
-        }
+        let source = self.bound_reference(reference)?;
+        Ok(Box::new(move |batch| {
+            let column = source.column(&batch)?;
+            let is_nan = compute_is_nan(&column)?;
+            not(&is_nan)
+        }))
     }
 
     fn less_than(
@@ -419,18 +460,14 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literal = get_arrow_datum(literal)?;
+        let source = self.bound_reference(reference)?;
+        let literal = get_arrow_datum(literal)?;
 
-            Ok(Box::new(move |batch| {
-                let left = project_column(&batch, idx)?;
-                let literal = try_cast_literal(&literal, left.data_type())?;
-                lt(&left, literal.as_ref())
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_true()
-        }
+        Ok(Box::new(move |batch| {
+            let left = source.column(&batch)?;
+            let literal = try_cast_literal(&literal, left.data_type())?;
+            lt(&left, literal.as_ref())
+        }))
     }
 
     fn less_than_or_eq(
@@ -439,18 +476,14 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literal = get_arrow_datum(literal)?;
+        let source = self.bound_reference(reference)?;
+        let literal = get_arrow_datum(literal)?;
 
-            Ok(Box::new(move |batch| {
-                let left = project_column(&batch, idx)?;
-                let literal = try_cast_literal(&literal, left.data_type())?;
-                lt_eq(&left, literal.as_ref())
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_true()
-        }
+        Ok(Box::new(move |batch| {
+            let left = source.column(&batch)?;
+            let literal = try_cast_literal(&literal, left.data_type())?;
+            lt_eq(&left, literal.as_ref())
+        }))
     }
 
     fn greater_than(
@@ -459,18 +492,14 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literal = get_arrow_datum(literal)?;
+        let source = self.bound_reference(reference)?;
+        let literal = get_arrow_datum(literal)?;
 
-            Ok(Box::new(move |batch| {
-                let left = project_column(&batch, idx)?;
-                let literal = try_cast_literal(&literal, left.data_type())?;
-                gt(&left, literal.as_ref())
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+        Ok(Box::new(move |batch| {
+            let left = source.column(&batch)?;
+            let literal = try_cast_literal(&literal, left.data_type())?;
+            gt(&left, literal.as_ref())
+        }))
     }
 
     fn greater_than_or_eq(
@@ -479,18 +508,14 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literal = get_arrow_datum(literal)?;
+        let source = self.bound_reference(reference)?;
+        let literal = get_arrow_datum(literal)?;
 
-            Ok(Box::new(move |batch| {
-                let left = project_column(&batch, idx)?;
-                let literal = try_cast_literal(&literal, left.data_type())?;
-                gt_eq(&left, literal.as_ref())
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+        Ok(Box::new(move |batch| {
+            let left = source.column(&batch)?;
+            let literal = try_cast_literal(&literal, left.data_type())?;
+            gt_eq(&left, literal.as_ref())
+        }))
     }
 
     fn eq(
@@ -499,18 +524,14 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literal = get_arrow_datum(literal)?;
+        let source = self.bound_reference(reference)?;
+        let literal = get_arrow_datum(literal)?;
 
-            Ok(Box::new(move |batch| {
-                let left = project_column(&batch, idx)?;
-                let literal = try_cast_literal(&literal, left.data_type())?;
-                eq(&left, literal.as_ref())
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+        Ok(Box::new(move |batch| {
+            let left = source.column(&batch)?;
+            let literal = try_cast_literal(&literal, left.data_type())?;
+            eq(&left, literal.as_ref())
+        }))
     }
 
     fn not_eq(
@@ -519,18 +540,14 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literal = get_arrow_datum(literal)?;
+        let source = self.bound_reference(reference)?;
+        let literal = get_arrow_datum(literal)?;
 
-            Ok(Box::new(move |batch| {
-                let left = project_column(&batch, idx)?;
-                let literal = try_cast_literal(&literal, left.data_type())?;
-                neq(&left, literal.as_ref())
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+        Ok(Box::new(move |batch| {
+            let left = source.column(&batch)?;
+            let literal = try_cast_literal(&literal, left.data_type())?;
+            neq(&left, literal.as_ref())
+        }))
     }
 
     fn starts_with(
@@ -539,18 +556,14 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literal = get_arrow_datum(literal)?;
+        let source = self.bound_reference(reference)?;
+        let literal = get_arrow_datum(literal)?;
 
-            Ok(Box::new(move |batch| {
-                let left = project_column(&batch, idx)?;
-                let literal = try_cast_literal(&literal, left.data_type())?;
-                starts_with(&left, literal.as_ref())
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+        Ok(Box::new(move |batch| {
+            let left = source.column(&batch)?;
+            let literal = try_cast_literal(&literal, left.data_type())?;
+            starts_with(&left, literal.as_ref())
+        }))
     }
 
     fn not_starts_with(
@@ -559,19 +572,15 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literal: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literal = get_arrow_datum(literal)?;
+        let source = self.bound_reference(reference)?;
+        let literal = get_arrow_datum(literal)?;
 
-            Ok(Box::new(move |batch| {
-                let left = project_column(&batch, idx)?;
-                let literal = try_cast_literal(&literal, left.data_type())?;
-                // update here if arrow ever adds a native not_starts_with
-                not(&starts_with(&left, literal.as_ref())?)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_true()
-        }
+        Ok(Box::new(move |batch| {
+            let left = source.column(&batch)?;
+            let literal = try_cast_literal(&literal, left.data_type())?;
+            // update here if arrow ever adds a native not_starts_with
+            not(&starts_with(&left, literal.as_ref())?)
+        }))
     }
 
     fn r#in(
@@ -580,28 +589,24 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literals: &FnvHashSet<Datum>,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literals: Vec<_> = literals
-                .iter()
-                .map(|lit| get_arrow_datum(lit).unwrap())
-                .collect();
+        let source = self.bound_reference(reference)?;
+        let literals: Vec<_> = literals
+            .iter()
+            .map(|lit| get_arrow_datum(lit).unwrap())
+            .collect();
 
-            Ok(Box::new(move |batch| {
-                // update this if arrow ever adds a native is_in kernel
-                let left = project_column(&batch, idx)?;
+        Ok(Box::new(move |batch| {
+            // update this if arrow ever adds a native is_in kernel
+            let left = source.column(&batch)?;
 
-                let mut acc = BooleanArray::from(vec![false; batch.num_rows()]);
-                for literal in &literals {
-                    let literal = try_cast_literal(literal, left.data_type())?;
-                    acc = or(&acc, &eq(&left, literal.as_ref())?)?
-                }
+            let mut acc = BooleanArray::from(vec![false; batch.num_rows()]);
+            for literal in &literals {
+                let literal = try_cast_literal(literal, left.data_type())?;
+                acc = or(&acc, &eq(&left, literal.as_ref())?)?
+            }
 
-                Ok(acc)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+            Ok(acc)
+        }))
     }
 
     fn not_in(
@@ -610,27 +615,23 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         literals: &FnvHashSet<Datum>,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
-            let literals: Vec<_> = literals
-                .iter()
-                .map(|lit| get_arrow_datum(lit).unwrap())
-                .collect();
+        let source = self.bound_reference(reference)?;
+        let literals: Vec<_> = literals
+            .iter()
+            .map(|lit| get_arrow_datum(lit).unwrap())
+            .collect();
 
-            Ok(Box::new(move |batch| {
-                // update this if arrow ever adds a native not_in kernel
-                let left = project_column(&batch, idx)?;
-                let mut acc = BooleanArray::from(vec![true; batch.num_rows()]);
-                for literal in &literals {
-                    let literal = try_cast_literal(literal, left.data_type())?;
-                    acc = and(&acc, &neq(&left, literal.as_ref())?)?
-                }
+        Ok(Box::new(move |batch| {
+            // update this if arrow ever adds a native not_in kernel
+            let left = source.column(&batch)?;
+            let mut acc = BooleanArray::from(vec![true; batch.num_rows()]);
+            for literal in &literals {
+                let literal = try_cast_literal(literal, left.data_type())?;
+                acc = and(&acc, &neq(&left, literal.as_ref())?)?
+            }
 
-                Ok(acc)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_true()
-        }
+            Ok(acc)
+        }))
     }
 }
 
@@ -640,6 +641,8 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
 ///
 /// The Arrow compute kernels that we use must match the type exactly, so first cast the literal
 /// into the type of the batch we read from Parquet before sending it to the compute kernel.
+/// This fails if the cast would change the value. See [`is_narrower`] for the types that need a
+/// cast of the column instead.
 fn try_cast_literal(
     literal: &Arc<dyn ArrowDatum + Send + Sync>,
     column_type: &DataType,
@@ -651,8 +654,41 @@ fn try_cast_literal(
         return Ok(Arc::clone(literal));
     }
 
-    let literal_array = cast(literal_array, column_type)?;
-    Ok(Arc::new(Scalar::new(literal_array)))
+    let cast_literal = cast_exact(literal_array, column_type)?;
+    if cast_exact(&cast_literal, literal_array.data_type())?.as_ref() != literal_array {
+        return Err(ArrowError::CastError(format!(
+            "{column_type} cannot represent the {} value of a filter",
+            literal_array.data_type()
+        )));
+    }
+    Ok(Arc::new(Scalar::new(cast_literal)))
+}
+
+/// Whether the values of a file have to be cast to the type of the column before a comparison,
+/// because the type of the file cannot represent every value of a filter. These are the type
+/// promotions of Iceberg, and files with timestamps in milliseconds.
+fn is_narrower(file_type: &DataType, column_type: &DataType) -> bool {
+    use DataType::*;
+    match (file_type, column_type) {
+        (Int32, Int64) | (Float32, Float64) | (Date32, Timestamp(_, None)) => true,
+        (Decimal128(file_precision, file_scale), Decimal128(precision, scale)) => {
+            file_precision < precision && file_scale == scale
+        }
+        (Timestamp(TimeUnit::Millisecond, _), Timestamp(unit, _)) => *unit != TimeUnit::Millisecond,
+        _ => false,
+    }
+}
+
+/// Casts values, and fails instead of returning null for a value that does not fit.
+fn cast_exact(
+    array: &dyn Array,
+    data_type: &DataType,
+) -> std::result::Result<ArrayRef, ArrowError> {
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    cast_with_options(array, data_type, &options)
 }
 
 #[cfg(test)]
@@ -660,15 +696,21 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
-    use arrow_array::{Array, BooleanArray, RecordBatch};
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Int32Array,
+        RecordBatch,
+    };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
 
-    use super::{CollectFieldIdVisitor, PredicateConverter};
+    use super::{CollectFieldIdVisitor, PredicateConverter, cast_exact, try_cast_literal};
+    use crate::arrow::{get_arrow_datum, type_to_arrow_type};
     use crate::expr::visitors::bound_predicate_visitor::visit;
     use crate::expr::{Bind, Predicate, Reference};
-    use crate::spec::{NestedField, PrimitiveType, Schema, SchemaRef, Type};
+    use crate::spec::{
+        Datum, NestedField, PrimitiveLiteral, PrimitiveType, Schema, SchemaRef, Type,
+    };
 
     fn table_schema_simple() -> SchemaRef {
         Arc::new(
@@ -774,8 +816,6 @@ mod tests {
 
     #[test]
     fn test_predicate_converter_nan() {
-        use arrow_array::Float32Array;
-
         let schema = table_schema_simple();
         let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "qux",
@@ -816,5 +856,139 @@ mod tests {
             [true, false, true, true]
         );
         assert!(!result.is_null(2));
+    }
+
+    /// A file that was written before a type promotion must give the same result as a file with
+    /// the promoted type.
+    #[test]
+    fn test_promoted_column() {
+        let schema_of = |data_type: &PrimitiveType| -> SchemaRef {
+            let field = NestedField::optional(1, "a", Type::Primitive(data_type.clone()));
+            Arc::new(
+                Schema::builder()
+                    .with_fields([Arc::new(field)])
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let evaluate = |column: &ArrayRef, schema: &SchemaRef, predicate: &Predicate| {
+            // The converter only needs to know that the column is at the top level.
+            let message = parse_message_type("message schema { optional int32 a = 1; }").unwrap();
+            let bound = predicate.bind(schema.clone(), true).unwrap();
+            let mut converter = PredicateConverter {
+                parquet_schema: &SchemaDescriptor::new(Arc::new(message)),
+                column_map: &HashMap::from([(1, 0)]),
+                column_indices: &vec![0],
+            };
+            let batch = RecordBatch::try_from_iter([("a", column.clone())]).unwrap();
+            visit(&mut converter, &bound).unwrap()(batch).unwrap()
+        };
+        let decimal = |value, precision| {
+            Datum::new(
+                PrimitiveType::Decimal {
+                    precision,
+                    scale: 2,
+                },
+                PrimitiveLiteral::Int128(value),
+            )
+        };
+        let day = 86_400_000_000i64;
+
+        // The values of the file, and values of the promoted type. The first one is in the file,
+        // the second one is not in the file but the old type has it, and the old type cannot
+        // represent the others.
+        let cases: Vec<(ArrayRef, Vec<Datum>)> = vec![
+            (
+                Arc::new(Int32Array::from(vec![Some(10), None, Some(20)])),
+                vec![
+                    Datum::long(10),
+                    Datum::long(15),
+                    Datum::long(3_000_000_000i64),
+                    Datum::long(-3_000_000_000i64),
+                ],
+            ),
+            (
+                Arc::new(Float32Array::from(vec![
+                    Some(0.1),
+                    None,
+                    Some(0.5),
+                    Some(f32::NAN),
+                    Some(f32::INFINITY),
+                ])),
+                vec![
+                    Datum::double(0.5),
+                    Datum::double(0.25),
+                    Datum::double(0.1),
+                    Datum::double(1e300),
+                ],
+            ),
+            (
+                Arc::new(
+                    Decimal128Array::from(vec![Some(1000), None, Some(2000)])
+                        .with_precision_and_scale(9, 2)
+                        .unwrap(),
+                ),
+                vec![
+                    decimal(1000, 18),
+                    decimal(1500, 18),
+                    decimal(10_000_000_000, 18),
+                    decimal(-10_000_000_000, 18),
+                ],
+            ),
+            (
+                Arc::new(Date32Array::from(vec![Some(1), None, Some(3)])),
+                vec![
+                    Datum::timestamp_micros(day),
+                    Datum::timestamp_micros(2 * day),
+                    Datum::timestamp_micros(day + 1),
+                    Datum::timestamp_micros(day - 1),
+                ],
+            ),
+        ];
+        let a = || Reference::new("a");
+        for (old, values) in cases {
+            let schema = schema_of(values[0].data_type());
+            let new_type = type_to_arrow_type(&Type::Primitive(values[0].data_type().clone()));
+            let new = cast_exact(&old, &new_type.unwrap()).unwrap();
+            let mut predicates = vec![
+                a().is_null(),
+                a().is_not_null(),
+                a().is_in(values.clone()),
+                a().is_not_in(values.clone()),
+            ];
+            if matches!(values[0].data_type(), PrimitiveType::Double) {
+                predicates.extend([a().is_nan(), a().is_not_nan()]);
+            }
+            for value in values {
+                predicates.extend([
+                    a().less_than(value.clone()),
+                    a().less_than_or_equal_to(value.clone()),
+                    a().greater_than(value.clone()),
+                    a().greater_than_or_equal_to(value.clone()),
+                    a().equal_to(value.clone()),
+                    a().not_equal_to(value),
+                ]);
+            }
+            for predicate in predicates {
+                for predicate in [predicate.clone(), !predicate] {
+                    let expected = evaluate(&new, &schema, &predicate);
+                    // The row with the null is the only one without a result.
+                    assert!(expected.null_count() <= 1, "{predicate}");
+                    assert_eq!(evaluate(&old, &schema, &predicate), expected, "{predicate}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cast_literal_does_not_change_the_value() {
+        let literal = get_arrow_datum(&Datum::long(3_000_000_000i64)).unwrap();
+        assert!(try_cast_literal(&literal, &DataType::Int32).is_err());
+        let literal = get_arrow_datum(&Datum::double(0.1)).unwrap();
+        assert!(try_cast_literal(&literal, &DataType::Float32).is_err());
+        let literal = get_arrow_datum(&Datum::string("a")).unwrap();
+        for data_type in [DataType::LargeUtf8, DataType::Utf8View] {
+            assert!(try_cast_literal(&literal, &data_type).is_ok());
+        }
     }
 }

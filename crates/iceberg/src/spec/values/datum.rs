@@ -1226,6 +1226,29 @@ impl Datum {
         }
     }
 
+    /// Converts a value from the metadata of a file to `target`, the current type of the column.
+    ///
+    /// Such a value keeps the type that the column had when the file was written. Returns `None`
+    /// if the value cannot be compared with values of `target`, so it must not be used to skip data.
+    pub(crate) fn promote_to(&self, target: &PrimitiveType) -> Option<Datum> {
+        use PrimitiveType::*;
+        match (&self.literal, &self.r#type, target) {
+            (PrimitiveLiteral::Int(val), Int | Long, Long) => Some(Datum::long(*val)),
+            (PrimitiveLiteral::Float(val), Float | Double, Double) => Some(Datum::double(val.0)),
+            (
+                PrimitiveLiteral::Int128(_),
+                Decimal { scale, .. },
+                Decimal {
+                    scale: target_scale,
+                    ..
+                },
+            ) if scale == target_scale => Some(Datum::new(target.clone(), self.literal.clone())),
+            // The literal can still have the old type. Then it is not comparable, even with itself.
+            (_, r#type, _) if r#type == target => self.partial_cmp(self).map(|_| self.clone()),
+            _ => None,
+        }
+    }
+
     /// Get the primitive literal from datum.
     pub fn literal(&self) -> &PrimitiveLiteral {
         &self.literal

@@ -28,7 +28,7 @@ use super::{
     Datum, FormatVersion, Schema, data_file_schema_v1, data_file_schema_v2, data_file_schema_v3,
 };
 use crate::error::Result;
-use crate::spec::{DEFAULT_PARTITION_SPEC_ID, Struct, StructType};
+use crate::spec::{DEFAULT_PARTITION_SPEC_ID, PartitionSpec, Struct, StructType};
 use crate::{Error, ErrorKind};
 
 /// Data file carries data file path, partition tuple, metrics, …
@@ -204,6 +204,39 @@ impl DataFile {
     /// Replaces the partition tuple of this data file.
     pub fn set_partition(&mut self, partition: Struct) {
         self.partition = partition;
+    }
+
+    /// Promotes the partition values to the types that the fields of `spec` have in `schema`.
+    ///
+    /// Manifests store partition values with the type that the source column had when they were
+    /// written. Without the promotion, equal values from before and after a change of that type
+    /// compare as different. Values of fields without a source column in `schema` are unchanged.
+    pub(crate) fn promote_partition(
+        &mut self,
+        spec: &PartitionSpec,
+        schema: &Schema,
+    ) -> Result<()> {
+        if self.partition.fields().len() != spec.fields().len() {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                "Partition value does not match the partition spec",
+            )
+            .with_context("partition spec id", spec.spec_id().to_string())
+            .with_context("file path", self.file_path()));
+        }
+
+        self.partition = std::mem::replace(&mut self.partition, Struct::empty())
+            .into_iter()
+            .zip(spec.fields())
+            .map(|(value, field)| {
+                let Some(source) = schema.field_by_id(field.source_id) else {
+                    return Ok(value);
+                };
+                let result_type = field.transform.result_type(&source.field_type)?;
+                Ok(value.map(|value| value.promote(&result_type)))
+            })
+            .collect::<Result<_>>()?;
+        Ok(())
     }
     /// Get the record count in the data file.
     pub fn record_count(&self) -> u64 {

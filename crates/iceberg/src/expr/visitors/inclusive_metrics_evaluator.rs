@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cmp::Ordering;
+
 use fnv::FnvHashSet;
 
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
@@ -64,12 +66,20 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
         self.data_file.value_counts.get(&field_id)
     }
 
-    fn lower_bound(&self, field_id: i32) -> Option<&Datum> {
-        self.data_file.lower_bounds.get(&field_id)
+    fn lower_bound(&self, reference: &BoundReference) -> Option<Datum> {
+        let field = reference.field();
+        self.data_file
+            .lower_bounds
+            .get(&field.id)?
+            .promote_to(field.field_type.as_primitive_type()?)
     }
 
-    fn upper_bound(&self, field_id: i32) -> Option<&Datum> {
-        self.data_file.upper_bounds.get(&field_id)
+    fn upper_bound(&self, reference: &BoundReference) -> Option<Datum> {
+        let field = reference.field();
+        self.data_file
+            .upper_bounds
+            .get(&field.id)?
+            .promote_to(field.field_type.as_primitive_type()?)
     }
 
     fn contains_nans_only(&self, field_id: i32) -> bool {
@@ -98,7 +108,7 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
         &mut self,
         reference: &BoundReference,
         datum: &Datum,
-        cmp_fn: fn(&Datum, &Datum) -> bool,
+        matches: fn(Ordering) -> bool,
         use_lower_bound: bool,
     ) -> crate::Result<bool> {
         let field_id = reference.field().id;
@@ -114,13 +124,13 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
         }
 
         let bound = if use_lower_bound {
-            self.lower_bound(field_id)
+            self.lower_bound(reference)
         } else {
-            self.upper_bound(field_id)
+            self.upper_bound(reference)
         };
 
         if let Some(bound) = bound {
-            if cmp_fn(bound, datum) {
+            if bound.partial_cmp(datum).is_none_or(matches) {
                 return ROWS_MIGHT_MATCH;
             }
 
@@ -216,7 +226,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> crate::Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::lt, true)
+        self.visit_inequality(reference, datum, Ordering::is_lt, true)
     }
 
     fn less_than_or_eq(
@@ -225,7 +235,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> crate::Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::le, true)
+        self.visit_inequality(reference, datum, Ordering::is_le, true)
     }
 
     fn greater_than(
@@ -234,7 +244,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> crate::Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::gt, false)
+        self.visit_inequality(reference, datum, Ordering::is_gt, false)
     }
 
     fn greater_than_or_eq(
@@ -243,7 +253,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> crate::Result<bool> {
-        self.visit_inequality(reference, datum, PartialOrd::ge, false)
+        self.visit_inequality(reference, datum, Ordering::is_ge, false)
     }
 
     fn eq(
@@ -258,7 +268,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             return ROWS_CANNOT_MATCH;
         }
 
-        if let Some(lower_bound) = self.lower_bound(field_id) {
+        if let Some(lower_bound) = self.lower_bound(reference) {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -268,7 +278,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = self.upper_bound(field_id) {
+        if let Some(upper_bound) = self.upper_bound(reference) {
             if upper_bound.is_nan() {
                 // NaN indicates unreliable bounds.
                 // See the InclusiveMetricsEvaluator docs for more.
@@ -312,7 +322,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             ));
         };
 
-        if let Some(lower_bound) = self.lower_bound(field_id) {
+        if let Some(lower_bound) = self.lower_bound(reference) {
             let PrimitiveLiteral::String(lower_bound) = lower_bound.literal() else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -330,7 +340,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             }
         }
 
-        if let Some(upper_bound) = self.upper_bound(field_id) {
+        if let Some(upper_bound) = self.upper_bound(reference) {
             let PrimitiveLiteral::String(upper_bound) = upper_bound.literal() else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -373,7 +383,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             ));
         };
 
-        let Some(lower_bound) = self.lower_bound(field_id) else {
+        let Some(lower_bound) = self.lower_bound(reference) else {
             return ROWS_MIGHT_MATCH;
         };
 
@@ -394,7 +404,7 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
         if lower_bound_str.chars().take(prefix_len).collect::<String>() == *prefix {
             // lower bound matches the prefix
 
-            let Some(upper_bound) = self.upper_bound(field_id) else {
+            let Some(upper_bound) = self.upper_bound(reference) else {
                 return ROWS_MIGHT_MATCH;
             };
 
@@ -437,25 +447,25 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
             return ROWS_MIGHT_MATCH;
         }
 
-        if let Some(lower_bound) = self.lower_bound(field_id) {
+        if let Some(lower_bound) = self.lower_bound(reference) {
             if lower_bound.is_nan() {
                 // NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
                 return ROWS_MIGHT_MATCH;
             }
 
-            if !literals.iter().any(|datum| datum.ge(lower_bound)) {
+            if literals.iter().all(|datum| datum.lt(&lower_bound)) {
                 // if all values are less than lower bound, rows cannot match.
                 return ROWS_CANNOT_MATCH;
             }
         }
 
-        if let Some(upper_bound) = self.upper_bound(field_id) {
+        if let Some(upper_bound) = self.upper_bound(reference) {
             if upper_bound.is_nan() {
                 // NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
                 return ROWS_MIGHT_MATCH;
             }
 
-            if !literals.iter().any(|datum| datum.le(upper_bound)) {
+            if literals.iter().all(|datum| datum.gt(&upper_bound)) {
                 // if all values are greater than upper bound, rows cannot match.
                 return ROWS_CANNOT_MATCH;
             }
@@ -490,6 +500,7 @@ mod test {
         NotNan, NotNull, NotStartsWith, StartsWith,
     };
     use crate::expr::visitors::inclusive_metrics_evaluator::InclusiveMetricsEvaluator;
+    use crate::expr::visitors::promotion_cases::PromotedColumn;
     use crate::expr::{
         BinaryExpression, Bind, BoundPredicate, Predicate, Reference, SetExpression,
         UnaryExpression,
@@ -2186,6 +2197,35 @@ mod test {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+        }
+    }
+
+    #[test]
+    fn test_promoted_column() {
+        for column in PromotedColumn::all() {
+            let mut file = create_test_data_file();
+            file.lower_bounds = HashMap::from([(1, (column.file_value)(10))]);
+            file.upper_bounds = HashMap::from([(1, (column.file_value)(20))]);
+            for (filter, matches) in column.filters() {
+                assert_eq!(
+                    InclusiveMetricsEvaluator::eval(&filter, &file, true).unwrap(),
+                    matches,
+                    "{filter} on {}",
+                    column.file_type
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_incomparable_bound_might_match() {
+        // Bounds of a type that cannot be promoted to the type of the column.
+        let mut file = create_test_data_file();
+        file.lower_bounds = HashMap::from([(1, Datum::string("a"))]);
+        file.upper_bounds = HashMap::from([(1, Datum::string("b"))]);
+        for (filter, _) in PromotedColumn::all()[0].filters() {
+            let result = InclusiveMetricsEvaluator::eval(&filter, &file, true).unwrap();
+            assert!(result, "{filter}");
         }
     }
 }

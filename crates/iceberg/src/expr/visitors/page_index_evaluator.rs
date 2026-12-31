@@ -17,6 +17,7 @@
 
 //! Evaluates predicates against a Parquet Page Index
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use fnv::FnvHashSet;
@@ -136,22 +137,26 @@ impl<'a> PageIndexEvaluator<'a> {
     where
         F: Fn(Option<Datum>, Option<Datum>, PageNullCount) -> Result<bool>,
     {
-        let Some(&parquet_column_index) =
-            self.iceberg_field_id_to_parquet_column_index.get(&field_id)
-        else {
-            // if the snapshot's column is not present in the row group,
-            // exit early
-            return match missing_col_behavior {
-                MissingColBehavior::CantMatch => self.skip_all_rows(),
-                MissingColBehavior::MightMatch => self.select_all_rows(),
-            };
-        };
-
         let Some(field) = self.snapshot_schema.field_by_id(field_id) else {
             return Err(Error::new(
                 ErrorKind::Unexpected,
                 format!("Field with id {field_id} missing from snapshot schema"),
             ));
+        };
+
+        let Some(&parquet_column_index) =
+            self.iceberg_field_id_to_parquet_column_index.get(&field_id)
+        else {
+            // A column the file does not carry reads as its initial default, else
+            // null; only the null case can be decided here.
+            return if field.initial_default.is_some() {
+                self.select_all_rows()
+            } else {
+                match missing_col_behavior {
+                    MissingColBehavior::CantMatch => self.skip_all_rows(),
+                    MissingColBehavior::MightMatch => self.select_all_rows(),
+                }
+            };
         };
 
         let Some(field_type) = field.field_type.as_primitive_type() else {
@@ -246,6 +251,10 @@ impl<'a> PageIndexEvaluator<'a> {
     where
         F: Fn(Option<Datum>, Option<Datum>, PageNullCount) -> Result<bool>,
     {
+        // The bounds have the type that the column had when the file was written.
+        let promote = |bound: Option<Datum>| bound?.promote_to(field_type);
+        let predicate = |min, max, null_count| predicate(promote(min), promote(max), null_count);
+
         let result: Result<Vec<bool>> = match column_index {
             ColumnIndexMetaData::NONE => {
                 return Ok(None);
@@ -383,7 +392,7 @@ impl<'a> PageIndexEvaluator<'a> {
         &mut self,
         reference: &BoundReference,
         datum: &Datum,
-        cmp_fn: fn(&Datum, &Datum) -> bool,
+        matches: fn(Ordering) -> bool,
         use_lower_bound: bool,
     ) -> Result<RowSelection> {
         let field_id = reference.field().id;
@@ -403,7 +412,7 @@ impl<'a> PageIndexEvaluator<'a> {
                 let bound = if use_lower_bound { min } else { max };
 
                 if let Some(bound) = bound {
-                    if cmp_fn(&bound, datum) {
+                    if bound.partial_cmp(datum).is_none_or(matches) {
                         return Ok(true);
                     }
 
@@ -500,7 +509,7 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<RowSelection> {
-        self.visit_inequality(reference, datum, PartialOrd::lt, true)
+        self.visit_inequality(reference, datum, Ordering::is_lt, true)
     }
 
     fn less_than_or_eq(
@@ -509,7 +518,7 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<RowSelection> {
-        self.visit_inequality(reference, datum, PartialOrd::le, true)
+        self.visit_inequality(reference, datum, Ordering::is_le, true)
     }
 
     fn greater_than(
@@ -518,7 +527,7 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<RowSelection> {
-        self.visit_inequality(reference, datum, PartialOrd::gt, false)
+        self.visit_inequality(reference, datum, Ordering::is_gt, false)
     }
 
     fn greater_than_or_eq(
@@ -527,7 +536,7 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
         datum: &Datum,
         _predicate: &BoundPredicate,
     ) -> Result<RowSelection> {
-        self.visit_inequality(reference, datum, PartialOrd::ge, false)
+        self.visit_inequality(reference, datum, Ordering::is_ge, false)
     }
 
     fn eq(
@@ -744,11 +753,11 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
                         // if all values are outside the bounds, no rows can match
                         return Ok(false);
                     }
-                    (Some(min), _) if !literals.iter().any(|datum| datum.ge(&min)) => {
+                    (Some(min), _) if literals.iter().all(|datum| datum.lt(&min)) => {
                         // if no values are within the min bound, no rows can match
                         return Ok(false);
                     }
-                    (_, Some(max)) if !literals.iter().any(|datum| datum.le(&max)) => {
+                    (_, Some(max)) if literals.iter().all(|datum| datum.gt(&max)) => {
                         // if no values are within the max bound, no rows can match
                         return Ok(false);
                     }
@@ -779,7 +788,9 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, Float32Array, RecordBatch, StringArray};
+    use arrow_array::{
+        ArrayRef, Decimal128Array, Float32Array, Int32Array, RecordBatch, StringArray,
+    };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::{
@@ -791,6 +802,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::PageIndexEvaluator;
+    use crate::expr::visitors::promotion_cases::PromotedColumn;
     use crate::expr::{Bind, Reference};
     use crate::spec::{Datum, NestedField, PrimitiveType, Schema, Type};
     use crate::{ErrorKind, Result};
@@ -1360,5 +1372,60 @@ mod tests {
         let field_id_map = HashMap::from_iter([(1, 0), (2, 1)]);
 
         Ok((iceberg_schema_ref, field_id_map))
+    }
+
+    #[test]
+    fn eval_promoted_column() -> Result<()> {
+        for column in PromotedColumn::all() {
+            // Decimals are stored as INT32 up to a precision of 9.
+            let values: ArrayRef = match column.file_type {
+                PrimitiveType::Int => Arc::new(Int32Array::from(vec![10, 20])),
+                PrimitiveType::Float => Arc::new(Float32Array::from(vec![10.0, 20.0])),
+                _ => Arc::new(
+                    Decimal128Array::from(vec![1000, 2000])
+                        .with_precision_and_scale(9, 2)
+                        .unwrap(),
+                ),
+            };
+            let batch = RecordBatch::try_from_iter([("a", values)]).unwrap();
+            let file = NamedTempFile::new().unwrap();
+            let mut writer =
+                ArrowWriter::try_new(file.reopen().unwrap(), batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let options =
+                ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+            let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                file.reopen().unwrap(),
+                options,
+            )
+            .unwrap();
+            let (column_index, offset_index, row_group) = get_test_metadata(reader.metadata());
+            for (filter, matches) in column.filters() {
+                let selection = PageIndexEvaluator::eval(
+                    &filter,
+                    &column_index,
+                    &offset_index,
+                    row_group,
+                    &HashMap::from([(1, 0)]),
+                    &column.schema,
+                )?;
+                // The bounds of decimal pages are not used.
+                let matches = matches || matches!(column.file_type, PrimitiveType::Decimal { .. });
+                let expected = if matches {
+                    RowSelector::select(2)
+                } else {
+                    RowSelector::skip(2)
+                };
+                assert_eq!(
+                    selection,
+                    vec![expected],
+                    "{filter} on {}",
+                    column.file_type
+                );
+            }
+        }
+        Ok(())
     }
 }

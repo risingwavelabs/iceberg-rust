@@ -1267,9 +1267,9 @@ mod tests {
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
         MAIN_BRANCH, ManifestContentType, ManifestEntry, ManifestFile, ManifestListWriter,
-        ManifestStatus, ManifestWriterBuilder, Operation, Schema, Snapshot, SnapshotRef,
-        SnapshotReference, SnapshotRetention, Struct, Summary, TableProperties,
-        UnboundPartitionSpec,
+        ManifestStatus, ManifestWriterBuilder, NestedField, Operation, PrimitiveType, Schema,
+        Snapshot, SnapshotRef, SnapshotReference, SnapshotRetention, Struct, Summary,
+        TableProperties, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
     #[cfg(feature = "encryption")]
@@ -3493,6 +3493,114 @@ mod tests {
             "partition summary should reflect both deleted duplicate files: {}",
             partition_prop.1
         );
+    }
+
+    /// The entries of old manifests have partition values of the type from before a promotion.
+    #[tokio::test]
+    async fn test_rewrite_files_after_partition_source_promotion() {
+        let base = retry_test_table();
+        let metadata = base
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_properties(HashMap::from([(
+                TableProperties::PROPERTY_WRITE_PARTITION_SUMMARY_LIMIT.to_string(),
+                "10".to_string(),
+            )]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = base.with_metadata(Arc::new(metadata));
+
+        // The column `x` is a long now, and was an int when the manifest was written.
+        let mut fields = table
+            .metadata()
+            .current_schema()
+            .as_struct()
+            .fields()
+            .to_vec();
+        assert_eq!(fields[0].name, "x");
+        fields[0] = NestedField::required(1, "x", Type::Primitive(PrimitiveType::Int)).into();
+        let old_schema = Schema::builder().with_fields(fields).build().unwrap();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_current_schema(old_schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let old_table = table.clone().with_metadata(Arc::new(metadata));
+        let old_data_file = |path| {
+            let mut file = retry_test_data_file(path);
+            file.set_partition(Struct::from_iter([Some(Literal::int(300))]));
+            file
+        };
+        let removed = old_data_file("test/old-input.parquet");
+        let manifest = write_retry_test_manifest(
+            &old_table,
+            "memory:///test/location/metadata/old-m1.avro",
+            861,
+            1,
+            vec![removed.clone(), old_data_file("test/old-survivor.parquet")],
+        )
+        .await;
+        let snapshot = write_retry_test_snapshot(
+            &table,
+            "memory:///test/location/metadata/list-861.avro",
+            861,
+            1,
+            None,
+            vec![manifest],
+            2,
+        )
+        .await;
+        let table = retry_test_table_at_snapshot(&table, snapshot);
+
+        let action = Arc::new(
+            Transaction::new(&table)
+                .rewrite_files()
+                .set_check_file_existence(true)
+                .delete_files([removed])
+                .add_data_files([retry_test_data_file("test/replacement.parquet")]),
+        );
+        let snapshot = committed_snapshot(action.commit(&table).await.unwrap());
+
+        let partitions: Vec<_> = snapshot
+            .summary()
+            .additional_properties
+            .iter()
+            .filter(|(key, _)| key.starts_with("partitions."))
+            .collect();
+        let [(partition, summary)] = partitions[..] else {
+            panic!("expected one changed partition: {partitions:?}");
+        };
+        assert_eq!(partition, "partitions.x=300");
+        assert!(summary.contains("added-data-files=1") && summary.contains("deleted-data-files=1"));
+
+        let manifest_list = table
+            .manifest_list_reader(&Arc::new(snapshot))
+            .load()
+            .await
+            .unwrap();
+        let mut files = 0;
+        for manifest in manifest_list.entries() {
+            for entry in manifest
+                .load_manifest(table.file_io())
+                .await
+                .unwrap()
+                .entries()
+            {
+                assert_eq!(
+                    entry.data_file().partition(),
+                    &Struct::from_iter([Some(Literal::long(300))])
+                );
+                files += 1;
+            }
+        }
+        assert_eq!(files, 3);
     }
 
     #[tokio::test]

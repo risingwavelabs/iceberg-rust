@@ -42,7 +42,9 @@ use crate::metadata_columns::{
 };
 use crate::partitioning::compute_unified_partition_type;
 use crate::runtime::Runtime;
-use crate::spec::{DEFAULT_SCHEMA_NAME_MAPPING, DataContentType, NameMapping, SnapshotRef};
+use crate::spec::{
+    DEFAULT_SCHEMA_NAME_MAPPING, DataContentType, NameMapping, SchemaRef, SnapshotRef,
+};
 use crate::table::Table;
 use crate::util::available_parallelism;
 use crate::util::snapshot::ancestors_of;
@@ -61,6 +63,8 @@ pub struct TableScanBuilder<'a> {
     from_snapshot_id: Option<i64>,
     // Inclusive upper bound for an incremental scan.
     to_snapshot_id: Option<i64>,
+    // Defaults to none which means the schema of the scanned snapshot
+    schema: Option<SchemaRef>,
     batch_size: Option<usize>,
     case_sensitive: bool,
     filter: Option<Predicate>,
@@ -81,6 +85,7 @@ impl<'a> TableScanBuilder<'a> {
             snapshot_id: None,
             from_snapshot_id: None,
             to_snapshot_id: None,
+            schema: None,
             batch_size: None,
             case_sensitive: true,
             filter: None,
@@ -157,6 +162,18 @@ impl<'a> TableScanBuilder<'a> {
     /// snapshots are not returned.
     pub fn to_snapshot_id(mut self, snapshot_id: i64) -> Self {
         self.to_snapshot_id = Some(snapshot_id);
+        self
+    }
+
+    /// Set the schema of the scan. When not set, it uses the schema of the
+    /// scanned snapshot.
+    ///
+    /// Column names and the filter are resolved in this schema, and the rows are
+    /// returned with it. A schema change does not create a snapshot, so a read of
+    /// the latest data should pass the current schema of the table. Time travel
+    /// should keep the schema of its snapshot.
+    pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+        self.schema = Some(schema);
         self
     }
 
@@ -286,7 +303,10 @@ impl<'a> TableScanBuilder<'a> {
             ));
         }
 
-        let schema = snapshot.schema(self.table.metadata())?;
+        let schema = match self.schema {
+            Some(schema) => schema,
+            None => snapshot.schema(self.table.metadata())?,
+        };
 
         // Check that all column names exist in the schema (skip reserved columns).
         if let Some(column_names) = self.column_names.as_ref() {
@@ -716,6 +736,7 @@ pub mod tests {
         Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, RunArray,
         StringArray,
     };
+    use arrow_select::concat::concat_batches;
     use futures::{TryStreamExt, stream};
     use minijinja::value::Value;
     use minijinja::{AutoEscape, Environment, context};
@@ -734,13 +755,13 @@ pub mod tests {
         RESERVED_COL_NAME_POS, RESERVED_COL_NAME_SPEC_ID, RESERVED_FIELD_ID_DELETE_FILE_PATH,
         RESERVED_FIELD_ID_DELETE_FILE_POS, RESERVED_FIELD_ID_POS,
     };
-    use crate::scan::FileScanTask;
+    use crate::scan::{FileScanTask, TableScanBuilder};
     use crate::spec::{
-        DEFAULT_SCHEMA_NAME_MAPPING, DataContentType, DataFileBuilder, DataFileFormat, Datum,
-        FormatVersion, Literal, MAIN_BRANCH, ManifestEntry, ManifestFile, ManifestListWriter,
-        ManifestStatus, ManifestWriterBuilder, NestedField, Operation, PartitionSpec,
-        PrimitiveType, Schema, Snapshot, Struct, StructType, Summary, TableMetadata,
-        TableMetadataBuilder, Type, UnboundPartitionSpec,
+        DEFAULT_SCHEMA_NAME_MAPPING, DataContentType, DataFile, DataFileBuilder, DataFileFormat,
+        Datum, FormatVersion, Literal, MAIN_BRANCH, ManifestEntry, ManifestFile,
+        ManifestListWriter, ManifestStatus, ManifestWriterBuilder, NestedField, Operation,
+        PartitionSpec, PrimitiveType, Schema, Snapshot, SortOrder, Struct, StructType, Summary,
+        TableMetadata, TableMetadataBuilder, Transform, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::test_runtime;
@@ -2424,6 +2445,113 @@ pub mod tests {
         values
     }
 
+    /// Changes the current schema of the table without a new snapshot: drops the
+    /// column `dropped` and adds the optional long column `added`.
+    fn change_schema(table: &Table, dropped: Option<&str>, added: &str) -> Table {
+        let metadata = table.metadata();
+        let schema = metadata.current_schema();
+        let mut fields = schema.as_struct().fields().to_vec();
+        fields.retain(|field| Some(field.name.as_str()) != dropped);
+        fields.push(Arc::new(NestedField::optional(
+            schema.highest_field_id() + 1,
+            added,
+            Type::Primitive(PrimitiveType::Long),
+        )));
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata.clone(), None)
+            .add_current_schema(Schema::builder().with_fields(fields).build().unwrap())
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    async fn read_batch(scan: TableScanBuilder<'_>) -> RecordBatch {
+        let batches: Vec<_> = scan
+            .build()
+            .unwrap()
+            .to_arrow()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_scan_with_schema_reads_added_column() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let rows = read_batch(fixture.table.scan().select(["y"]))
+            .await
+            .num_rows();
+        let table = change_schema(&fixture.table, None, "added");
+
+        // The schema of the snapshot does not have the column.
+        assert!(table.scan().select(["added"]).build().is_err());
+
+        let batch = read_batch(
+            table
+                .scan()
+                .with_schema(table.metadata().current_schema().clone())
+                .select(["y", "added"])
+                .with_filter(Reference::new("added").is_null()),
+        )
+        .await;
+        assert_eq!(batch.num_rows(), rows);
+        assert_eq!(batch.column_by_name("y").unwrap().null_count(), 0);
+        assert_eq!(batch.column_by_name("added").unwrap().null_count(), rows);
+    }
+
+    #[tokio::test]
+    async fn test_scan_with_schema_reads_reused_column_name() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let table = change_schema(&fixture.table, Some("i64"), "i64");
+
+        // The snapshot still reads the dropped column.
+        let old = read_batch(table.scan().select(["i64"])).await;
+        assert_eq!(old.column(0).null_count(), 0);
+
+        // The new column has the same name, but none of the old values.
+        let new = read_batch(
+            table
+                .scan()
+                .with_schema(table.metadata().current_schema().clone())
+                .select(["i64"])
+                .with_filter(Reference::new("i64").is_null()),
+        )
+        .await;
+        assert_eq!(new.num_rows(), old.num_rows());
+        assert_eq!(new.column(0).null_count(), old.num_rows());
+    }
+
+    #[tokio::test]
+    async fn test_scan_with_schema_skips_files() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let table = change_schema(&fixture.table, None, "added");
+        let schema = table.metadata().current_schema().clone();
+
+        // The two files have the partition values x = 100 and x = 300.
+        let tasks: Vec<_> = table
+            .scan()
+            .with_schema(schema.clone())
+            .with_filter(Reference::new("x").greater_than(Datum::long(200)))
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].data_file_path.ends_with("/3.parquet"));
+        assert_eq!(tasks[0].schema, schema);
+    }
+
     #[tokio::test]
     async fn test_open_parquet_no_deletions() {
         let mut fixture = TableTestFixture::new();
@@ -3996,5 +4124,264 @@ pub mod tests {
             })
             .collect();
         assert_eq!(y, (1100..1200).collect::<Vec<i64>>());
+    }
+
+    /// Commits `files` in one manifest that is written with the current schema of the table.
+    async fn commit_files(table: &Table, files: Vec<DataFile>) -> Table {
+        let metadata = table.metadata();
+        let sequence_number = metadata.last_sequence_number() + 1;
+        let location = format!("memory:///promotion/{}", Uuid::new_v4());
+
+        let writer = ManifestWriterBuilder::new(
+            table
+                .file_io()
+                .new_output(format!("{location}/manifest.avro"))
+                .unwrap(),
+            Some(sequence_number),
+            metadata.current_schema().clone(),
+            metadata.default_partition_spec().as_ref().clone(),
+        );
+        let mut writer = if files[0].content_type() == DataContentType::Data {
+            writer.build_v2_data()
+        } else {
+            writer.build_v2_deletes()
+        };
+        for file in files {
+            writer.add_file(file, sequence_number).unwrap();
+        }
+        let manifest = writer.write_manifest_file().await.unwrap();
+
+        let mut manifests = match metadata.current_snapshot() {
+            Some(snapshot) => table
+                .manifest_list_reader(snapshot)
+                .load()
+                .await
+                .unwrap()
+                .entries()
+                .to_vec(),
+            None => vec![],
+        };
+        manifests.push(manifest);
+        let manifest_list = format!("{location}/manifest_list.avro");
+        let parent_snapshot_id = metadata.current_snapshot_id();
+        let mut list_writer = ManifestListWriter::v2(
+            table
+                .file_io()
+                .new_output(&manifest_list)
+                .unwrap()
+                .writer()
+                .await
+                .unwrap(),
+            sequence_number,
+            parent_snapshot_id,
+            sequence_number,
+        );
+        list_writer.add_manifests(manifests.into_iter()).unwrap();
+        list_writer.close().await.unwrap();
+
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(sequence_number)
+            .with_parent_snapshot_id(parent_snapshot_id)
+            .with_sequence_number(sequence_number)
+            .with_timestamp_ms(metadata.last_updated_ms + 1)
+            .with_schema_id(metadata.current_schema_id())
+            .with_manifest_list(manifest_list)
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .build();
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata.clone(), None)
+            .set_branch_snapshot(snapshot, MAIN_BRANCH)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    /// Partition values are stored with the type that the source column had when the manifest was
+    /// written. After the column is promoted, old data files must still be found by partition
+    /// filters and matched with new delete files.
+    async fn check_scan_after_partition_source_promotion(
+        transform: Transform,
+        (old_type, old_value): (PrimitiveType, Literal),
+        (new_type, new_value): (PrimitiveType, Literal),
+        filter_value: Datum,
+    ) {
+        let schema = |source_type| {
+            Schema::builder()
+                .with_fields([
+                    NestedField::optional(1, "part", Type::Primitive(source_type)).into(),
+                ])
+                .build()
+                .unwrap()
+        };
+        let file = |path: &str, content, partition: &Literal| {
+            DataFileBuilder::default()
+                .content(content)
+                .file_path(path.to_string())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(100)
+                .record_count(1)
+                .partition_spec_id(0)
+                .partition(Struct::from_iter([Some(partition.clone())]))
+                .equality_ids((content == DataContentType::EqualityDeletes).then(|| vec![1]))
+                .build()
+                .unwrap()
+        };
+
+        let old_schema = schema(old_type);
+        let spec = PartitionSpec::builder(old_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("part", "part_value", transform)
+            .unwrap()
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            old_schema,
+            spec,
+            SortOrder::unsorted_order(),
+            "memory:///promotion".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = Table::builder()
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["db", "promotion"]).unwrap())
+            .file_io(FileIO::new_with_memory())
+            .runtime(test_runtime())
+            .build()
+            .unwrap();
+
+        let table = commit_files(&table, vec![file(
+            "data",
+            DataContentType::Data,
+            &old_value,
+        )])
+        .await;
+        let table = commit_files(&table, vec![
+            file("old-pos", DataContentType::PositionDeletes, &old_value),
+            file("old-eq", DataContentType::EqualityDeletes, &old_value),
+        ])
+        .await;
+        let metadata = TableMetadataBuilder::new_from_metadata(table.metadata().clone(), None)
+            .add_current_schema(schema(new_type))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+        let table = commit_files(&table, vec![
+            file("new-pos", DataContentType::PositionDeletes, &new_value),
+            file("new-eq", DataContentType::EqualityDeletes, &new_value),
+        ])
+        .await;
+
+        let filtered = table
+            .scan()
+            .with_filter(Reference::new("part").equal_to(filter_value));
+        let mut plans = vec![];
+        for scan in [table.scan(), filtered] {
+            let tasks: Vec<FileScanTask> = scan
+                .build()
+                .unwrap()
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            plans.push(
+                tasks
+                    .into_iter()
+                    .map(|task| {
+                        let mut deletes: Vec<_> = task
+                            .deletes
+                            .into_iter()
+                            .map(|file| file.file_path)
+                            .collect();
+                        deletes.sort_unstable();
+                        (task.partition.unwrap(), deletes)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        let expected = vec![(
+            Struct::from_iter([Some(new_value)]),
+            ["new-eq", "new-pos", "old-eq", "old-pos"]
+                .map(String::from)
+                .to_vec(),
+        )];
+        assert_eq!(
+            plans,
+            [expected.clone(), expected],
+            "[unfiltered, filtered]"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_int_to_long() {
+        check_scan_after_partition_source_promotion(
+            Transform::Identity,
+            (PrimitiveType::Int, Literal::int(1)),
+            (PrimitiveType::Long, Literal::long(1)),
+            Datum::long(1),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_truncated_int_to_long() {
+        check_scan_after_partition_source_promotion(
+            Transform::Truncate(10),
+            (PrimitiveType::Int, Literal::int(10)),
+            (PrimitiveType::Long, Literal::long(10)),
+            Datum::long(15),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_bucketed_int_to_long() {
+        // The buckets of an int and of the equal long are the same, and are always ints.
+        check_scan_after_partition_source_promotion(
+            Transform::Bucket(16),
+            (PrimitiveType::Int, Literal::int(3)),
+            (PrimitiveType::Long, Literal::int(3)),
+            Datum::long(34),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_float_to_double() {
+        check_scan_after_partition_source_promotion(
+            Transform::Identity,
+            (PrimitiveType::Float, Literal::float(0.1)),
+            (PrimitiveType::Double, Literal::double(0.1f32)),
+            Datum::double(0.1f32),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_after_partition_source_promotion_decimal_precision() {
+        let decimal = |precision| PrimitiveType::Decimal {
+            precision,
+            scale: 2,
+        };
+        check_scan_after_partition_source_promotion(
+            Transform::Identity,
+            (decimal(9), Literal::decimal(123)),
+            (decimal(18), Literal::decimal(123)),
+            Datum::decimal_from_str("1.23").unwrap(),
+        )
+        .await;
     }
 }
