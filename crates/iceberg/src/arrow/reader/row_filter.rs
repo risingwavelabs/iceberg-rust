@@ -1445,6 +1445,43 @@ mod tests {
         assert_missing_matches_present(cases, &schema, &present, &missing).await;
     }
 
+    /// A comparison with a missing column is null, so an explicit `NOT` around it matches
+    /// no rows either. The pruning evaluators do not support `NOT`, so they are off here.
+    #[tokio::test]
+    async fn test_not_on_missing_column_matches_no_rows() {
+        let schema = evolved_schema(
+            NestedField::optional(2, "d", Type::Primitive(PrimitiveType::Double)),
+            NestedField::optional(3, "s", Type::Primitive(PrimitiveType::String)),
+        );
+        let dir = TempDir::new().unwrap();
+        let (present, missing) = write_evolved_files(
+            &dir,
+            Arc::new(Float64Array::from(vec![None::<f64>; 3])),
+            Arc::new(StringArray::from(vec![None::<&str>; 3])),
+        );
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_row_group_filtering_enabled(false)
+            .build();
+        let d = || Reference::new("d");
+        let s = || Reference::new("s");
+        for predicate in [
+            d().less_than(Datum::double(1.0)),
+            d().less_than_or_equal_to(Datum::double(1.0)),
+            d().greater_than(Datum::double(1.0)),
+            d().equal_to(Datum::double(1.0)),
+            d().is_in([Datum::double(1.0), Datum::double(2.0)]),
+            d().is_not_in([Datum::double(1.0), Datum::double(2.0)]),
+            s().starts_with(Datum::string("f")),
+            s().not_starts_with(Datum::string("f")),
+        ] {
+            let not = !predicate;
+            for path in [&present, &missing] {
+                let ids = try_scan_ids(&reader, &schema, path, &not).await.unwrap();
+                assert_eq!(ids, Vec::<i32>::new(), "{path} {not}");
+            }
+        }
+    }
+
     /// With an initial default, a missing column filters like a present column
     /// holding that default in every row.
     #[tokio::test]
