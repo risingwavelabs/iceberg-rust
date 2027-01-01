@@ -295,6 +295,18 @@ mod tests {
         assert_eq!(actual_schema.as_ref(), &expected_schema);
     }
 
+    #[test]
+    fn test_check_cmd_requires_exactly_one_location() {
+        for locations in [vec![], vec![table_metadata_location(); 2]] {
+            let mut cmd = create_external_table_cmd();
+            cmd.locations = locations;
+
+            let err = check_cmd(&cmd).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+            assert!(err.message().contains("exactly one metadata location"));
+        }
+    }
+
     #[tokio::test]
     async fn test_schema_of_created_external_table_sql() {
         let mut state = SessionStateBuilder::new().with_default_features().build();
